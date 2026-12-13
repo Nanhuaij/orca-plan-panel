@@ -7,6 +7,7 @@ An Orca right-sidebar plan checklist plugin for tracking plans, drafting, and se
 ## Requirements
 
 - Orca `>= 1.4.259`
+- Windows. The UIA helper matches the composer by its placeholder or the attach button, in Chinese and English (随心输入 / Ask anything, 附加文件 / Attach, 折叠 / Collapse)。
 - Windows (uses PowerShell UI Automation helper `src/uia-helper.ps1` for chat input integration)
 
 ## 安装
@@ -35,7 +36,7 @@ orca plugin install Nanhuaij/orca-plan-panel
 
 ## Project Structure
 
-- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.11`)
+- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.12`)
 - `src/worker.ts` — Trusted worker backend
 - `src/uia-helper.ps1` — PowerShell UIA helper
 - `panel/index.html` — Sidebar panel UI

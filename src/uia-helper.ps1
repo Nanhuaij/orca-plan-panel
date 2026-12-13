@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [Console]::InputEncoding = $utf8NoBom
@@ -182,10 +182,15 @@ public static class OrcaUiaHelper
     {
         var walker = TreeWalker.ControlViewWalker;
         var current = edit;
-        var attachCond = new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new PropertyCondition(AutomationElement.NameProperty, "\u9644\u52a0\u6587\u4ef6")
-        );
+        Condition[] attachConditions = new Condition[AttachButtonNames.Length];
+        for (int index = 0; index < AttachButtonNames.Length; index++)
+        {
+            attachConditions[index] = new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new PropertyCondition(AutomationElement.NameProperty, AttachButtonNames[index])
+            );
+        }
+        var attachCond = new OrCondition(attachConditions);
 
         for (int depth = 0; depth < 3; depth++)
         {
@@ -234,6 +239,28 @@ public static class OrcaUiaHelper
         }
     }
 
+    // Orca's UI ships in several languages; match the composer by its placeholder
+    // or by the attach button next to it, in either language.
+    private static readonly string[] ChatInputPlaceholders = new string[]
+    {
+        "\u968f\u5fc3\u8f93\u5165", // 随心输入
+        "Ask anything",
+        "Type a message",
+        "Send a message",
+        "Message",
+        "Ask Orca"
+    };
+
+    private static readonly string[] AttachButtonNames = new string[]
+    {
+        "\u9644\u52a0\u6587\u4ef6", // 附加文件
+        "Attach",
+        "Attach file",
+        "Attach files",
+        "Add attachment",
+        "Add files"
+    };
+
     private static bool IsChatInput(AutomationElement el, bool requireVisible, out ValuePattern vp)
     {
         vp = null;
@@ -248,9 +275,12 @@ public static class OrcaUiaHelper
             if (!TryGetWritableValuePattern(el, out vp)) return false;
 
             var name = cur.Name ?? string.Empty;
-            if (name.StartsWith("\u968f\u5fc3\u8f93\u5165", StringComparison.Ordinal))
+            foreach (var placeholder in ChatInputPlaceholders)
             {
-                return true;
+                if (name.StartsWith(placeholder, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
             return HasAttachButtonNearby(el);
         }
@@ -643,12 +673,21 @@ public static class OrcaUiaHelper
                 {
                     var current = button.Current;
                     var name = current.Name ?? "";
-                    if (!name.StartsWith("\u6298\u53e0 ", StringComparison.Ordinal) &&
-                        !name.StartsWith("\u5c55\u5f00 ", StringComparison.Ordinal))
+                    string prefix = null;
+                    foreach (var candidate in new string[]
+                        { "\u6298\u53e0 ", "\u5c55\u5f00 ", "Collapse ", "Expand " })
+                    {
+                        if (name.StartsWith(candidate, StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefix = candidate;
+                            break;
+                        }
+                    }
+                    if (prefix == null)
                     {
                         continue;
                     }
-                    var label = name.Substring(3).Trim();
+                    var label = name.Substring(prefix.Length).Trim();
                     if (label == "Bots" || label == "\u6240\u6709 bots" || label.Length == 0)
                     {
                         continue;
