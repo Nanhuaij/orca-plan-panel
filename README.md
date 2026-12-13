@@ -35,7 +35,7 @@ orca plugin install Nanhuaij/orca-plan-panel
 
 ## Project Structure
 
-- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.9`)
+- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.10`)
 - `src/worker.ts` — Trusted worker backend
 - `src/uia-helper.ps1` — PowerShell UIA helper
 - `panel/index.html` — Sidebar panel UI
@@ -50,6 +50,7 @@ node scripts/plan-cli.mjs update --id <计划 ID> --status todo|doing|done   # -
 node scripts/plan-cli.mjs remove --id <计划 ID>
 ```
 
+- CLI 的纯逻辑（参数解析、`--done`/`--status`、插件 key 匹配、参数白名单、超时解析）在 `src/plan-cli.test.ts` 里有表驱动测试；`scripts/plan-cli.mjs` 被 import 时不会执行命令。
 - `--plugin` 默认 `local.plan-panel`；找不到时会按插件 id 自动匹配（兼容其他 publisher），存在多个同 id 条目时优先开发插件。
 - 成功写入返回 `ok:true` 且 `verified:true`（会回读校验）；失败不重写、不落到其他存储。
 

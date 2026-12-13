@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const DEFAULT_PLUGIN = 'local.plan-panel'
 const DEFAULT_PANEL = 'plan-panel'
@@ -52,7 +52,7 @@ function printUsage() {
 也不会在找不到目标时改写到其他文件。`)
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const args = { __proto__: null, _: [] }
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]
@@ -100,10 +100,15 @@ function targetLabel(args) {
   return process.env.ORCA_ENVIRONMENT || 'local'
 }
 
+export function readTimeoutMs(value) {
+  if (typeof value !== 'string' || !value.trim()) return DEFAULT_TIMEOUT_MS
+  const parsed = Number(value.trim())
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_TIMEOUT_MS
+  return Math.min(Math.max(Math.round(parsed), 1_000), 120_000)
+}
+
 function timeoutMs(args) {
-  const value = Number(args['timeout-ms'])
-  if (!Number.isFinite(value) || value <= 0) return DEFAULT_TIMEOUT_MS
-  return Math.min(Math.max(Math.round(value), 1_000), 120_000)
+  return readTimeoutMs(args['timeout-ms'])
 }
 
 function execFileAsync(file, args, options) {
@@ -332,12 +337,12 @@ async function checkTarget(plugin, args, options = {}) {
   }
 }
 
-function normalizeTitle(value) {
+export function normalizeTitle(value) {
   if (typeof value !== 'string') return ''
   return value.replace(/\s+/gu, ' ').trim()
 }
 
-function normalizePrompt(value) {
+export function normalizePrompt(value) {
   if (typeof value !== 'string') return ''
   return value.replace(/\r\n?/g, '\n').trim()
 }
@@ -416,7 +421,7 @@ async function buildAddPayload(args) {
   return status ? { title, prompt, status } : { title, prompt }
 }
 
-function normalizeStatusArg(value) {
+export function normalizeStatusArg(value) {
   if (typeof value !== 'string') return ''
   const text = value.trim().toLowerCase()
   return text === 'todo' || text === 'doing' || text === 'done' ? text : ''
@@ -486,7 +491,7 @@ async function commandAdd(plugin, args) {
   })
 }
 
-function parseDoneValue(value) {
+export function parseDoneValue(value) {
   if (typeof value === 'boolean') return value
   if (typeof value === 'string') {
     const normalized = value.trim().toLowerCase()
@@ -780,8 +785,21 @@ async function commandOpen(plugin, panel, args) {
   emit({ ok: true, target, opened: true, panel })
 }
 
-function pluginIdOf(key) {
+export function pluginIdOf(key) {
   return typeof key === 'string' ? key.slice(key.lastIndexOf('.') + 1) : ''
+}
+
+export function matchPluginKey(requested, plugins) {
+  if (!Array.isArray(plugins)) return requested
+  if (plugins.some((entry) => entry?.pluginKey === requested)) return requested
+  const bareId = pluginIdOf(requested)
+  const sameId = plugins.filter((entry) => pluginIdOf(entry?.pluginKey) === bareId)
+  if (sameId.length === 1) return sameId[0].pluginKey
+  if (sameId.length > 1) {
+    const dev = sameId.find((entry) => entry.isDev === true)
+    if (dev) return dev.pluginKey
+  }
+  return requested
 }
 
 async function resolvePluginKey(requested, args) {
@@ -793,16 +811,7 @@ async function resolvePluginKey(requested, args) {
   } catch {
     return requested
   }
-  if (!plugins) return requested
-  if (plugins.some((entry) => entry?.pluginKey === requested)) return requested
-  const bareId = pluginIdOf(requested)
-  const sameId = plugins.filter((entry) => pluginIdOf(entry?.pluginKey) === bareId)
-  if (sameId.length === 1) return sameId[0].pluginKey
-  if (sameId.length > 1) {
-    const dev = sameId.find((entry) => entry.isDev === true)
-    if (dev) return dev.pluginKey
-  }
-  return requested
+  return matchPluginKey(requested, plugins)
 }
 
 const COMMAND_FLAGS = {
@@ -827,9 +836,13 @@ const COMMAND_FLAGS = {
 }
 const COMMON_FLAGS = ['environment', 'plugin', 'panel', 'timeout-ms', 'json', 'help', 'h']
 
-function validateFlags(command, args) {
+export function unknownFlags(command, args) {
   const allowed = new Set([...(COMMAND_FLAGS[command] ?? []), ...COMMON_FLAGS])
-  const unknown = Object.keys(args).filter((key) => key !== '_' && !allowed.has(key))
+  return Object.keys(args).filter((key) => key !== '_' && !allowed.has(key))
+}
+
+function validateFlags(command, args) {
+  const unknown = unknownFlags(command, args)
   if (unknown.length === 0) return true
   fail(
     'invalid_arguments',
@@ -901,6 +914,19 @@ async function main() {
   fail('unknown_command', `未知命令：${command}。运行 --help 查看用法。`)
 }
 
-main().catch((error) => {
-  fail('unexpected_error', error instanceof Error ? error.message : String(error))
-})
+// Importing this file (e.g. from the plugin's own tests) must not run the CLI.
+function invokedDirectly() {
+  const entry = process.argv[1]
+  if (!entry) return false
+  try {
+    return pathToFileURL(entry).href.toLowerCase() === import.meta.url.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+if (invokedDirectly()) {
+  main().catch((error) => {
+    fail('unexpected_error', error instanceof Error ? error.message : String(error))
+  })
+}
