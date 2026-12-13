@@ -2,14 +2,16 @@
 
 import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 
 const DEFAULT_PLUGIN = 'local.plan-panel'
 const DEFAULT_PANEL = 'plan-panel'
 const MAX_TITLE_LENGTH = 200
 const MAX_PROMPT_LENGTH = 20_000
 const DEFAULT_TIMEOUT_MS = 60_000
+const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 
 function printUsage() {
   console.log(`Orca 计划栏写入入口
@@ -30,7 +32,7 @@ function printUsage() {
   --from-project <项目>   可为 move 校验来源项目，配合 --from-host <主机 ID>
                           update 和 remove 按 ID 定位，可用 --project 和 --host 校验归属
   --environment <选择器>   指定 Orca 环境；默认使用当前环境或 local
-  --plugin <插件 key>      默认 ${DEFAULT_PLUGIN}
+  --plugin <插件 key>      默认 ${DEFAULT_PLUGIN}；找不到时按插件 id 自动匹配（兼容其他 publisher）
   --panel <面板 id>        默认 ${DEFAULT_PANEL}
   --timeout-ms <毫秒>      默认 ${DEFAULT_TIMEOUT_MS}
   --json                   保留给机器调用；本入口始终输出 JSON
@@ -303,8 +305,8 @@ async function checkTarget(plugin, args) {
   if (found.isDev !== true) {
     fail(
       'target_not_dev',
-      `计划栏 ${plugin} 已安装但不是开发插件（目标：${target}）。当前稳定写入入口只能调用开发插件；请在包含该插件的开发目录运行 orca plugin dev load，或明确指定正确的环境。没有写入任何地方。`,
-      { target: { environment: target, pluginKey: plugin } }
+      `计划栏 ${found.pluginKey} 已安装但不是开发插件（目标：${target}）。Orca 只允许调用开发插件的 worker，安装版无法被本入口写入。修复：把插件源码目录注册为开发文件夹 —— orca plugin dev load "<源码目录>"（先用 --json 运行，按返回的 --approve <fingerprint> 重试；当前入口所在目录：${PLUGIN_DIR}）。没有写入任何地方。`,
+      { target: { environment: target, pluginKey: found.pluginKey } }
     )
     return null
   }
@@ -733,10 +735,35 @@ async function commandOpen(plugin, panel, args) {
   emit({ ok: true, target, opened: true, panel })
 }
 
+function pluginIdOf(key) {
+  return typeof key === 'string' ? key.slice(key.lastIndexOf('.') + 1) : ''
+}
+
+async function resolvePluginKey(requested, args) {
+  let plugins
+  try {
+    const result = await runOrca(['plugin', 'list', '--json', ...environmentArgs(args)], args)
+    const list = unwrapResult(parseJson(result.stdout))
+    plugins = Array.isArray(list?.plugins) ? list.plugins : null
+  } catch {
+    return requested
+  }
+  if (!plugins) return requested
+  if (plugins.some((entry) => entry?.pluginKey === requested)) return requested
+  const bareId = pluginIdOf(requested)
+  const sameId = plugins.filter((entry) => pluginIdOf(entry?.pluginKey) === bareId)
+  if (sameId.length === 1) return sameId[0].pluginKey
+  if (sameId.length > 1) {
+    const dev = sameId.find((entry) => entry.isDev === true)
+    if (dev) return dev.pluginKey
+  }
+  return requested
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const command = typeof args._[0] === 'string' ? args._[0] : ''
-  const plugin =
+  const requestedPlugin =
     typeof args.plugin === 'string' && args.plugin.trim() ? args.plugin.trim() : DEFAULT_PLUGIN
   const panel =
     typeof args.panel === 'string' && args.panel.trim() ? args.panel.trim() : DEFAULT_PANEL
@@ -746,6 +773,7 @@ async function main() {
     if (!command) process.exitCode = 1
     return
   }
+  const plugin = await resolvePluginKey(requestedPlugin, args)
   if (command === 'add') {
     await commandAdd(plugin, args)
     return
