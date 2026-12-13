@@ -349,9 +349,8 @@
         box-sizing: border-box;
         width: max-content;
         max-width: min(380px, calc(100vw - 16px));
-        max-height: 60vh;
-        overflow: auto;
-        overscroll-behavior: contain;
+        max-height: 45vh;
+        overflow: hidden;
         padding: 8px 10px;
         border: 1px solid var(--orca-border);
         border-radius: calc(var(--orca-radius, 6px) + 2px);
@@ -367,9 +366,6 @@
         display: flex;
       }
 
-      .plan-tip[data-scroll='true'] {
-        pointer-events: auto;
-      }
 
       .plan-tip-title {
         font-weight: 600;
@@ -383,6 +379,36 @@
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+      }
+
+      .plan-tip[data-clipped='true']::after {
+        content: '点按条目查看完整内容';
+        margin-top: 2px;
+        color: var(--orca-muted-foreground);
+        font-size: 11px;
+      }
+
+      .status-undo {
+        height: 20px;
+        margin-left: 6px;
+        padding: 0 6px;
+        font-size: 11px;
+      }
+
+      .detail-title {
+        font-size: 13px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .detail-body {
+        max-height: 45vh;
+        overflow: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 12px;
+        line-height: 1.55;
+        color: var(--orca-muted-foreground);
       }
 
       .plan-tip-body {
@@ -681,13 +707,23 @@
         </select>
       </div>
 
-      <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+      <div id="status" class="status" role="status" aria-live="polite" hidden>
+        <span id="status-text"></span>
+        <button id="status-undo" class="btn ghost status-undo" type="button" hidden>撤销</button>
+      </div>
 
       <main id="plans-main" inert>
         <div id="plan-menu" class="context-menu" hidden>
           <button id="rename-plan" class="btn ghost" type="button">编辑标题和提示词</button>
           <button id="move-plan" class="btn ghost" type="button">移动到项目…</button>
         </div>
+        <dialog id="detail-dialog" class="form-panel" aria-labelledby="detail-title">
+          <strong id="detail-title" class="detail-title"></strong>
+          <div id="detail-body" class="detail-body"></div>
+          <div class="form-actions">
+            <button id="close-detail" class="btn" type="button">关闭</button>
+          </div>
+        </dialog>
         <dialog id="project-dialog" class="form-panel project-dialog" aria-labelledby="project-dialog-title">
           <label class="field" for="project-options">
             <span id="project-dialog-title" class="field-label">选择项目</span>
@@ -772,6 +808,12 @@
         renamePlan: document.getElementById('rename-plan'),
         movePlan: document.getElementById('move-plan'),
         status: document.getElementById('status'),
+        statusText: document.getElementById('status-text'),
+        statusUndo: document.getElementById('status-undo'),
+        detailDialog: document.getElementById('detail-dialog'),
+        detailTitle: document.getElementById('detail-title'),
+        detailBody: document.getElementById('detail-body'),
+        closeDetail: document.getElementById('close-detail'),
         addToggle: document.getElementById('add-toggle'),
         editPlan: document.getElementById('edit-plan'),
         importToggle: document.getElementById('import-toggle'),
@@ -918,8 +960,9 @@
       function setStatus(message, tone, options) {
         clearTimeout(statusTimer)
         elements.status.hidden = !message
-        elements.status.textContent = message
+        elements.statusText.textContent = message
         elements.status.dataset.tone = tone || 'info'
+        if (elements.statusUndo) elements.statusUndo.hidden = true
         if (message && !(options && options.sticky)) {
           statusTimer = window.setTimeout(
             () => {
@@ -978,7 +1021,7 @@
         tipClearTimeout(tipHideTimer)
         if (!planTip) return
         planTip.removeAttribute('data-open')
-        planTip.removeAttribute('data-scroll')
+        planTip.removeAttribute('data-clipped')
         planTip.style.left = ''
         planTip.style.top = ''
         planTip.replaceChildren()
@@ -1068,7 +1111,7 @@
           tip.replaceChildren(...buildTipNodes(plan))
           tip.setAttribute('data-open', 'true')
           tip.setAttribute(
-            'data-scroll',
+            'data-clipped',
             tip.scrollHeight > tip.clientHeight + 2 ? 'true' : 'false'
           )
           placeTip(tip, row)
@@ -1082,7 +1125,7 @@
         tipHideTimer = tipSetTimeout(() => {
           if (!planTip) return
           planTip.removeAttribute('data-open')
-          planTip.removeAttribute('data-scroll')
+          planTip.removeAttribute('data-clipped')
           planTip.style.left = ''
           planTip.style.top = ''
           planTip.replaceChildren()
@@ -1096,6 +1139,13 @@
         row.addEventListener('mouseleave', hideTip)
         row.addEventListener('focusin', () => showTip(plan, row))
         row.addEventListener('focusout', hideTip)
+        row.addEventListener('click', (event) => {
+          const target = event.target
+          if (target && typeof target.closest === 'function' && target.closest('.action, .plan-check')) {
+            return
+          }
+          openDetail(plan)
+        })
         row.addEventListener('contextmenu', (event) => {
           hideTip()
           openMenu(event, plan, row)
@@ -1171,12 +1221,68 @@
         return 'todo'
       }
 
+      function openDetail(plan) {
+        hideTipNow()
+        elements.detailTitle.textContent = plan.title || '（无标题）'
+        const meta = [planStatusOf(plan) === 'doing' ? '进行中' : plan.done ? '已完成' : '待办']
+        if (plan.projectName) meta.push(plan.projectName)
+        const created = formatPlanTime(plan)
+        if (created) meta.push('创建于 ' + created)
+        const detail = typeof plan.prompt === 'string' ? plan.prompt.trim() : ''
+        elements.detailBody.textContent = meta.join(' · ') + '\n\n' + (detail || '（没有详细提示词）')
+        if (elements.detailDialog && typeof elements.detailDialog.showModal === 'function') {
+          elements.detailDialog.showModal()
+        }
+      }
+
+      function describeFocus() {
+        const active = document.activeElement
+        if (!active || typeof elements.main.contains !== 'function' || !elements.main.contains(active)) {
+          return null
+        }
+        const row = typeof active.closest === 'function' ? active.closest('.plan-row') : null
+        const planId = row && row.dataset ? row.dataset.planId : ''
+        if (!planId) return null
+        const classes = active.classList
+        if (!classes) return null
+        const role = classes.contains('plan-check')
+          ? 'check'
+          : classes.contains('start')
+            ? 'start'
+            : classes.contains('delete')
+              ? 'delete'
+              : classes.contains('action')
+                ? 'action'
+                : ''
+        return role ? { planId, role } : null
+      }
+
+      function restoreFocus(target) {
+        if (!target) return
+        const row = elements.main.querySelector
+          ? elements.main.querySelector('.plan-row[data-plan-id="' + target.planId + '"]')
+          : null
+        if (!row || !row.querySelector) return
+        const selector =
+          target.role === 'check'
+            ? '.plan-check'
+            : target.role === 'start'
+              ? '.action.start'
+              : target.role === 'delete'
+                ? '.action.delete'
+                : '.action'
+        const node = row.querySelector(selector)
+        if (node && typeof node.focus === 'function') node.focus()
+      }
+
       function render() {
         hideTip()
         closeMenu()
-        const todo = plans.filter((plan) => planStatusOf(plan) === 'todo').sort(comparePlans)
-        const doing = plans.filter((plan) => planStatusOf(plan) === 'doing').sort(comparePlans)
-        const completed = plans.filter((plan) => planStatusOf(plan) === 'done').sort(comparePlans)
+        const focusBefore = describeFocus()
+        const visible = plans.filter((plan) => !pendingDeletes.has(plan.id))
+        const todo = visible.filter((plan) => planStatusOf(plan) === 'todo').sort(comparePlans)
+        const doing = visible.filter((plan) => planStatusOf(plan) === 'doing').sort(comparePlans)
+        const completed = visible.filter((plan) => planStatusOf(plan) === 'done').sort(comparePlans)
         const open = todo.length + doing.length
 
         elements.count.textContent =
@@ -1193,6 +1299,7 @@
         elements.empty.hidden = plans.length !== 0
         elements.allDone.hidden = !(open === 0 && completed.length > 0)
         document.title = plans.length > 0 ? '计划 (' + open + ')' : '计划'
+        restoreFocus(focusBefore)
       }
 
       async function planRequest(name, input) {
@@ -1219,6 +1326,7 @@
 
       function resetForms() {
         closeMenu()
+        if (elements.detailDialog && elements.detailDialog.open) elements.detailDialog.close()
         if (elements.projectDialog.open) elements.projectDialog.close()
         hideAdd()
         hideImport()
@@ -1310,13 +1418,55 @@
         }
       }
 
+      const DELETE_UNDO_MS = 6000
+      const pendingDeletes = new Map()
+
+      function clearTimer(id) {
+        if (!id) return
+        if (typeof window.clearTimeout === 'function') {
+          window.clearTimeout(id)
+          return
+        }
+        if (typeof clearTimeout === 'function') clearTimeout(id)
+      }
+
+      function shortText(value, max) {
+        const text = String(value || '')
+        return text.length > max ? text.slice(0, max - 1) + '…' : text
+      }
+
       async function deletePlan(plan) {
+        if (pendingDeletes.has(plan.id)) return
+        const entry = { plan, projectKey: plan.projectKey || null, timer: 0 }
+        entry.timer = window.setTimeout(() => void commitDelete(plan.id), DELETE_UNDO_MS)
+        pendingDeletes.set(plan.id, entry)
+        // Disappear at once, but nothing leaves storage until the window closes.
+        render()
+        setStatus('已删除「' + shortText(plan.title, 24) + '」。', 'success')
+        if (elements.statusUndo) elements.statusUndo.hidden = false
+      }
+
+      async function commitDelete(id) {
+        const entry = pendingDeletes.get(id)
+        if (!entry) return
+        pendingDeletes.delete(id)
         try {
-          await mutatePlan('remove-plan', { id: plan.id }, plan.projectKey || null)
+          await mutatePlan('remove-plan', { id: entry.plan.id }, entry.projectKey)
           setStatus('已删除计划。', 'success')
         } catch (error) {
           setStatus(error.message, 'error')
+          await reloadPlans()
         }
+      }
+
+      function undoDelete() {
+        if (pendingDeletes.size === 0) return
+        for (const entry of pendingDeletes.values()) clearTimer(entry.timer)
+        const count = pendingDeletes.size
+        pendingDeletes.clear()
+        if (elements.statusUndo) elements.statusUndo.hidden = true
+        render()
+        setStatus('已撤销删除（' + count + ' 条）。', 'info')
       }
 
       async function savePlan() {
@@ -1691,8 +1841,16 @@
         }
       })
 
+      if (elements.statusUndo) {
+        elements.statusUndo.addEventListener('click', () => undoDelete())
+      }
+      elements.closeDetail.addEventListener('click', () => {
+        if (elements.detailDialog.open) elements.detailDialog.close()
+      })
+
       document.addEventListener('keydown', (event) => {
         if (event.key !== 'Escape') return
+        if (elements.detailDialog && elements.detailDialog.open) return
         if (!elements.menu.hidden) {
           closeMenu()
           return
