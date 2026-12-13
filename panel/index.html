@@ -340,6 +340,56 @@
         white-space: nowrap;
       }
 
+      .plan-tip {
+        position: fixed;
+        z-index: 60;
+        display: none;
+        flex-direction: column;
+        gap: 3px;
+        box-sizing: border-box;
+        width: max-content;
+        max-width: min(380px, calc(100vw - 16px));
+        max-height: 60vh;
+        overflow: auto;
+        overscroll-behavior: contain;
+        padding: 8px 10px;
+        border: 1px solid var(--orca-border);
+        border-radius: calc(var(--orca-radius, 6px) + 2px);
+        background: var(--orca-card, var(--orca-background, #ffffff));
+        box-shadow: 0 10px 28px rgb(0 0 0 / 20%);
+        color: var(--orca-card-foreground, var(--orca-foreground, inherit));
+        font-size: 12px;
+        line-height: 1.55;
+        pointer-events: none;
+      }
+
+      .plan-tip[data-open='true'] {
+        display: flex;
+      }
+
+      .plan-tip[data-scroll='true'] {
+        pointer-events: auto;
+      }
+
+      .plan-tip-title {
+        font-weight: 600;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
+      .plan-tip-meta {
+        color: var(--orca-muted-foreground);
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .plan-tip-body {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+
       .row-actions {
         display: flex;
         flex: none;
@@ -871,11 +921,110 @@
         }
       }
 
+      const planTip = document.createElement('div')
+      planTip.className = 'plan-tip'
+      planTip.setAttribute('role', 'tooltip')
+      document.body.append(planTip)
+
+      let tipShowTimer = 0
+      let tipHideTimer = 0
+
+      function formatPlanTime(plan) {
+        const created = Number(plan && plan.createdAt)
+        if (!Number.isFinite(created) || created <= 0) return ''
+        try {
+          return new Date(created).toLocaleString(undefined, {
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit'
+          })
+        } catch {
+          return ''
+        }
+      }
+
+      function buildTipNodes(plan) {
+        const head = document.createElement('div')
+        head.className = 'plan-tip-title'
+        head.textContent = plan.title || '（无标题）'
+
+        const metaParts = [plan.done ? '已完成' : '待办']
+        if (plan.projectName) metaParts.push(plan.projectName)
+        const created = formatPlanTime(plan)
+        if (created) metaParts.push('创建于 ' + created)
+        const meta = document.createElement('div')
+        meta.className = 'plan-tip-meta'
+        meta.textContent = metaParts.join(' · ')
+
+        const body = document.createElement('div')
+        body.className = 'plan-tip-body'
+        const detail = typeof plan.prompt === 'string' ? plan.prompt.trim() : ''
+        body.textContent = detail || '（没有详细提示词）'
+
+        return [head, meta, body]
+      }
+
+      function placeTip(row) {
+        const rect = row.getBoundingClientRect()
+        const margin = 8
+        const width = planTip.offsetWidth
+        const height = planTip.offsetHeight
+        const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - width - margin))
+        let top = rect.bottom + 6
+        if (top + height > window.innerHeight - margin) {
+          const above = rect.top - height - 6
+          top = above >= margin ? above : Math.max(margin, window.innerHeight - height - margin)
+        }
+        planTip.style.left = Math.round(left) + 'px'
+        planTip.style.top = Math.round(top) + 'px'
+      }
+
+      function showTip(plan, row) {
+        window.clearTimeout(tipShowTimer)
+        window.clearTimeout(tipHideTimer)
+        tipShowTimer = window.setTimeout(() => {
+          if (!row.isConnected) return
+          planTip.replaceChildren(...buildTipNodes(plan))
+          planTip.setAttribute('data-open', 'true')
+          planTip.setAttribute(
+            'data-scroll',
+            planTip.scrollHeight > planTip.clientHeight + 2 ? 'true' : 'false'
+          )
+          placeTip(row)
+        }, 200)
+      }
+
+      function hideTip() {
+        window.clearTimeout(tipShowTimer)
+        window.clearTimeout(tipHideTimer)
+        tipHideTimer = window.setTimeout(() => {
+          planTip.removeAttribute('data-open')
+          planTip.removeAttribute('data-scroll')
+          planTip.style.left = ''
+          planTip.style.top = ''
+          planTip.replaceChildren()
+        }, 120)
+      }
+
+      planTip.addEventListener('mouseenter', () => window.clearTimeout(tipHideTimer))
+      planTip.addEventListener('mouseleave', hideTip)
+      window.addEventListener('scroll', hideTip, true)
+      window.addEventListener('resize', hideTip)
+      document.addEventListener('mousedown', hideTip, true)
+
       function buildRow(plan) {
         const row = document.createElement('li')
         row.className = 'plan-row'
         row.dataset.planId = plan.id
-        row.addEventListener('contextmenu', (event) => openMenu(event, plan, row))
+        row.addEventListener('mouseenter', () => showTip(plan, row))
+        row.addEventListener('mouseleave', hideTip)
+        row.addEventListener('focusin', () => showTip(plan, row))
+        row.addEventListener('focusout', hideTip)
+        row.addEventListener('contextmenu', (event) => {
+          hideTip()
+          openMenu(event, plan, row)
+        })
         row.addEventListener('keydown', (event) => {
           if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
             openMenu(event, plan, row)
@@ -894,7 +1043,10 @@
         const title = document.createElement('span')
         title.className = 'plan-title'
         title.textContent = plan.title
-        title.title = plan.projectName ? `${plan.title}（${plan.projectName}）` : plan.title
+        title.setAttribute(
+          'aria-label',
+          plan.projectName ? `${plan.title}（${plan.projectName}）` : plan.title
+        )
 
         const actions = document.createElement('div')
         actions.className = 'row-actions'
@@ -925,6 +1077,7 @@
       }
 
       function render() {
+        hideTip()
         const active = plans.filter((plan) => !plan.done).sort(comparePlans)
         const completed = plans.filter((plan) => plan.done).sort(comparePlans)
 

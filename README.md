@@ -35,7 +35,7 @@ orca plugin install Nanhuaij/orca-plan-panel
 
 ## Project Structure
 
-- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.1`)
+- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.2`)
 - `src/worker.ts` — Trusted worker backend
 - `src/uia-helper.ps1` — PowerShell UIA helper
 - `panel/index.html` — Sidebar panel UI
@@ -54,6 +54,8 @@ node scripts/plan-cli.mjs remove --id <计划 ID>
 - 成功写入返回 `ok:true` 且 `verified:true`（会回读校验）；失败不重写、不落到其他存储。
 
 ## 说明
+
+- 鼠标悬停在计划条目上会浮出详情：完整标题、状态、所属项目、创建时间与详细提示词（多行原样显示，过长可滚动）。
 
 - 计划数据存放在插件自己的 storage（`plugins-data/<插件 key>/storage.json`）。
 - UIA helper 只在点「编辑计划」时读取当前聊天窗口，用于把提示词贴进输入框。
