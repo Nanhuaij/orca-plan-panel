@@ -792,22 +792,32 @@ function describeError(error: unknown): string {
   return [code, message].filter(Boolean).join(', ') || 'unknown error'
 }
 
-class UiaHelperClient {
+export type UiaHelperOptions = {
+  /** Injection point for tests: spawns the helper process. */
+  spawnImpl?: typeof spawn
+  helperPath?: string
+}
+
+export class UiaHelperClient {
   private child: ChildProcessWithoutNullStreams | null = null
-  private stdoutBuffer = ''
   private nextId = 1
   private readonly pending = new Map<
     number,
     {
+      proc: ChildProcessWithoutNullStreams
       resolve: (value: HelperResponse) => void
       reject: (error: Error) => void
       timer: ReturnType<typeof setTimeout>
     }
   >()
   private readonly log: (message: string) => void
+  private readonly spawnImpl: typeof spawn
+  private readonly helperPath: string
 
-  constructor(log: (message: string) => void) {
+  constructor(log: (message: string) => void, options: UiaHelperOptions = {}) {
     this.log = log
+    this.spawnImpl = options.spawnImpl ?? spawn
+    this.helperPath = options.helperPath ?? HELPER_SCRIPT_PATH
   }
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
@@ -815,27 +825,29 @@ class UiaHelperClient {
       return this.child
     }
 
-    const proc = spawn(
+    const proc = this.spawnImpl(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HELPER_SCRIPT_PATH],
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.helperPath],
       {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true
       }
     )
 
-    this.stdoutBuffer = ''
     this.child = proc
 
+    // The line buffer belongs to this process. A dying helper must never leave a
+    // half line behind that mangles the first reply of the process replacing it.
+    let stdoutBuffer = ''
     proc.stdout.setEncoding('utf8')
     proc.stdout.on('data', (chunk: string) => {
-      this.stdoutBuffer += chunk
-      let nl = this.stdoutBuffer.indexOf('\n')
+      stdoutBuffer += chunk
+      let nl = stdoutBuffer.indexOf('\n')
       while (nl !== -1) {
-        const line = this.stdoutBuffer.slice(0, nl).trim()
-        this.stdoutBuffer = this.stdoutBuffer.slice(nl + 1)
-        if (line) this.handleLine(line)
-        nl = this.stdoutBuffer.indexOf('\n')
+        const line = stdoutBuffer.slice(0, nl).trim()
+        stdoutBuffer = stdoutBuffer.slice(nl + 1)
+        if (line) this.handleLine(proc, line)
+        nl = stdoutBuffer.indexOf('\n')
       }
     })
 
@@ -858,7 +870,7 @@ class UiaHelperClient {
     return proc
   }
 
-  private handleLine(line: string): void {
+  private handleLine(proc: ChildProcessWithoutNullStreams, line: string): void {
     let parsed: HelperResponse
     try {
       parsed = JSON.parse(line) as HelperResponse
@@ -869,7 +881,8 @@ class UiaHelperClient {
     const id = typeof parsed.id === 'number' ? parsed.id : null
     if (id === null) return
     const waiter = this.pending.get(id)
-    if (!waiter) return
+    // Only the process that received the request may answer it.
+    if (!waiter || waiter.proc !== proc) return
     this.pending.delete(id)
     clearTimeout(waiter.timer)
     waiter.resolve(parsed)
@@ -879,7 +892,10 @@ class UiaHelperClient {
     if (this.child === proc) {
       this.child = null
     }
-    for (const [id, waiter] of this.pending.entries()) {
+    for (const [id, waiter] of [...this.pending.entries()]) {
+      // Requests queued for the replacement process must survive: only this
+      // process's own waiters are lost with it.
+      if (waiter.proc !== proc) continue
       clearTimeout(waiter.timer)
       waiter.reject(reason)
       this.pending.delete(id)
@@ -896,15 +912,17 @@ class UiaHelperClient {
 
     return new Promise<HelperResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
+        const current = this.pending.get(id)
+        if (!current || current.proc !== proc) return
         this.pending.delete(id)
         reject(new Error(`UIA 助手响应超时 (${op}, ${timeoutMs}ms)`))
       }, timeoutMs)
 
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { proc, resolve, reject, timer })
       proc.stdin.write(line, 'utf8', (error) => {
         if (!error) return
         const waiter = this.pending.get(id)
-        if (!waiter) return
+        if (!waiter || waiter.proc !== proc) return
         this.pending.delete(id)
         clearTimeout(waiter.timer)
         waiter.reject(error)
