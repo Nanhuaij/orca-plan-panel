@@ -631,3 +631,45 @@ test('collectBotProjects scans child workspaces under a bot via lineage and pare
     { projectId: 'repo-b', hostId: 'ssh:dev', name: 'other-repo' }
   ])
 })
+
+test('import-plans refuses an oversized batch and writes nothing', async () => {
+  const host = testHost({})
+  const mounted = await mountWorker(worker, { host })
+  const items = Array.from({ length: worker.MAX_IMPORT_ITEMS + 1 }, (_, index) => ({
+    title: '批量 ' + index,
+    prompt: '内容 ' + index
+  }))
+
+  const rejected = await mounted.request('import-plans', { items }) as any
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.code, 'batch_too_large')
+  assert.match(rejected.message, /500/u)
+
+  const empty = await mounted.request('list-plans') as any
+  assert.equal(empty.count, 0, 'a rejected import must not write any plan')
+
+  // Exactly at the limit still goes through.
+  const accepted = await mounted.request('import-plans', {
+    items: items.slice(0, worker.MAX_IMPORT_ITEMS)
+  }) as any
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.count, worker.MAX_IMPORT_ITEMS)
+})
+
+test('import-plans refuses a batch that is too large in bytes', async () => {
+  const host = testHost({})
+  const mounted = await mountWorker(worker, { host })
+  const big = 'x'.repeat(19_000)
+  const items = Array.from({ length: 120 }, (_, index) => ({
+    title: '大 ' + index,
+    prompt: big
+  }))
+
+  const rejected = await mounted.request('import-plans', { items }) as any
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.code, 'batch_too_large')
+  assert.match(rejected.message, /字节/u)
+
+  const empty = await mounted.request('list-plans') as any
+  assert.equal(empty.count, 0)
+})

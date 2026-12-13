@@ -20,6 +20,10 @@ export interface StartPlanTimings {
 export const PLAN_STORAGE_KEY = 'plans.v1'
 export const MAX_PLAN_TITLE_LENGTH = 200
 export const MAX_PLAN_PROMPT_LENGTH = 20_000
+/** One import request may not carry more than this many plans. */
+export const MAX_IMPORT_ITEMS = 500
+/** ...nor more than this many bytes of titles plus prompts together. */
+export const MAX_IMPORT_BYTES = 2 * 1024 * 1024
 
 export type PlanStatus = 'todo' | 'doing' | 'done'
 
@@ -1880,11 +1884,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!Array.isArray(items) || items.length === 0) {
       return failure('invalid_input', '缺少计划内容。')
     }
+    if (batch && items.length > MAX_IMPORT_ITEMS) {
+      return failure(
+        'batch_too_large',
+        `一次最多导入 ${MAX_IMPORT_ITEMS} 条，本次收到 ${items.length} 条；请拆成多次导入。没有写入任何计划。`
+      )
+    }
     const values: AddPlanInput[] = []
     for (const item of items) {
       const parsed = parseAddPlanInput(item)
       if (!parsed.ok) return parsed
       values.push(parsed.value)
+    }
+    // Validate the whole batch before touching the store: a rejected import must
+    // never leave half of it behind.
+    const totalBytes = values.reduce(
+      (sum, value) =>
+        sum + Buffer.byteLength(value.title, 'utf8') + Buffer.byteLength(value.prompt, 'utf8'),
+      0
+    )
+    if (batch && totalBytes > MAX_IMPORT_BYTES) {
+      return failure(
+        'batch_too_large',
+        `导入内容过大（${totalBytes} 字节），一次最多 ${MAX_IMPORT_BYTES} 字节；请拆成多次导入。没有写入任何计划。`
+      )
     }
     return withStore(async (store) => {
       const catalog = await readProjectCatalog(store)
