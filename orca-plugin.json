@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "plan-panel",
   "name": "计划栏",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "右侧栏计划清单：记录计划，开始写入草稿，编辑计划直接发送到当前聊天。",
   "engines": {
     "orca": ">=1.4.259"

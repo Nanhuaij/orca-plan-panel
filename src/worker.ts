@@ -21,10 +21,14 @@ export const PLAN_STORAGE_KEY = 'plans.v1'
 export const MAX_PLAN_TITLE_LENGTH = 200
 export const MAX_PLAN_PROMPT_LENGTH = 20_000
 
+export type PlanStatus = 'todo' | 'doing' | 'done'
+
 export type StoredPlan = {
   id: string
   title: string
   prompt: string
+  status: PlanStatus
+  /** Kept in sync with `status === 'done'` so older readers keep working. */
   done: boolean
   createdAt: number
 }
@@ -32,6 +36,12 @@ export type StoredPlan = {
 export type AddPlanInput = {
   title: string
   prompt: string
+  status?: PlanStatus
+}
+
+export function normalizeStatus(value: unknown, done = false): PlanStatus {
+  if (value === 'todo' || value === 'doing' || value === 'done') return value
+  return done ? 'done' : 'todo'
 }
 
 type AddPlanParseResult =
@@ -137,11 +147,13 @@ export function sanitizePlanList(value: unknown): StoredPlan[] {
       typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)
         ? record.createdAt
         : Date.now()
+    const status = normalizeStatus(record.status, record.done === true)
     const plan: StoredPlan = {
       id,
       title,
       prompt,
-      done: record.done === true,
+      status,
+      done: status === 'done',
       createdAt
     }
     result.push(plan)
@@ -184,7 +196,14 @@ export function parseAddPlanInput(input: unknown): AddPlanParseResult {
       message: `提示词过长，最多 ${MAX_PLAN_PROMPT_LENGTH} 个字符。`
     }
   }
-  return { ok: true, value: { title, prompt } }
+  let status: PlanStatus = 'todo'
+  if (record.status !== undefined && record.status !== null) {
+    if (record.status !== 'todo' && record.status !== 'doing' && record.status !== 'done') {
+      return { ok: false, code: 'invalid_status', message: '状态只能是 todo、doing 或 done。' }
+    }
+    status = record.status
+  }
+  return { ok: true, value: { title, prompt, status } }
 }
 
 type Project = { projectId: string; hostId: string; name: string }
@@ -550,6 +569,7 @@ export type UpdatePlanInput = {
   title?: string
   prompt?: string
   done?: boolean
+  status?: PlanStatus
 }
 
 type UpdatePlanParseResult =
@@ -601,11 +621,19 @@ export function parseUpdatePlanInput(input: unknown): UpdatePlanParseResult {
     hasChange = true
   }
 
-  if (record.done !== undefined && record.done !== null) {
+  if (record.status !== undefined && record.status !== null) {
+    if (record.status !== 'todo' && record.status !== 'doing' && record.status !== 'done') {
+      return { ok: false, code: 'invalid_status', message: '状态只能是 todo、doing 或 done。' }
+    }
+    value.status = record.status
+    value.done = record.status === 'done'
+    hasChange = true
+  } else if (record.done !== undefined && record.done !== null) {
     if (typeof record.done !== 'boolean') {
       return { ok: false, code: 'invalid_done', message: 'done 必须是 true 或 false。' }
     }
     value.done = record.done
+    value.status = record.done ? 'done' : 'todo'
     hasChange = true
   }
 
@@ -1249,7 +1277,7 @@ export function buildEditPlanPrompt(plans: readonly StoredPlan[], chat: ChatTarg
   const sorted = [...plans].sort((a, b) => a.createdAt - b.createdAt)
   const shown = sorted.slice(0, 40)
   const lines = shown.map((plan, index) => {
-    const status = plan.done ? '已完成' : '待办'
+    const status = plan.status === 'doing' ? '进行中' : plan.done ? '已完成' : '待办'
     return `${index + 1}. id=${plan.id} | ${status} | 标题：${oneLine(plan.title, 120)}`
   })
   const more =
@@ -1278,7 +1306,7 @@ ${empty}${more}
 可用命令（在终端执行；路径是绝对路径）：
 - 查看全部：${cli} list ${projectArgs}
 - 新增：${cli} add ${projectArgs} --title "<精简标题>" --prompt "<详细提示词>"
-- 更新：${cli} update --id "<计划 ID>" ${projectArgs} [--title "<新标题>"] [--prompt "<新提示词>"] [--done true|false]
+- 更新：${cli} update --id "<计划 ID>" ${projectArgs} [--title "<新标题>"] [--prompt "<新提示词>"] [--status todo|doing|done] [--done true|false]
 - 删除：${cli} remove --id "<计划 ID>" ${projectArgs}
 - 移动：${cli} move --id "<计划 ID>" ${moveSource} --project "<用户明确指定的目标项目 ID 或 unassigned>" [--host "<目标主机 ID>"]
 
@@ -1757,7 +1785,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const plans = values.map((value, index) => {
         let id = randomUUID()
         while (findPlan(store, id)) id = randomUUID()
-        return { ...value, id, done: false, createdAt: createdAt + index }
+        const status: PlanStatus = value.status ?? 'todo'
+        return { ...value, id, status, done: status === 'done', createdAt: createdAt + index }
       })
       putBucket(store, project, [...current, ...plans])
       await saveStore(store)
@@ -1778,6 +1807,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const error = await checkSource(store, found, asRecord(input))
       if (error) return error
       const plan = { ...found.plan, ...changes }
+      plan.done = plan.status === 'done'
       const plans = [...found.bucket.plans]
       plans[found.index] = plan
       putBucket(store, found.bucket.project, plans)

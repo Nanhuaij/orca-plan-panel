@@ -742,6 +742,11 @@
         <div id="all-done" class="all-done" hidden>待办已清空，全部完成。</div>
         <ul id="plan-list" class="list" aria-label="待办计划"></ul>
 
+        <details id="doing-group" class="done-group" open hidden>
+          <summary>进行中 <span id="doing-count" class="count">0</span></summary>
+          <ul id="doing-list" class="list" aria-label="进行中计划"></ul>
+        </details>
+
         <details id="done-group" class="done-group" hidden>
           <summary>已完成 <span id="done-count" class="count">0</span></summary>
           <ul id="done-list" class="list done-list" aria-label="已完成计划"></ul>
@@ -783,6 +788,9 @@
         emptyAdd: document.getElementById('empty-add'),
         allDone: document.getElementById('all-done'),
         planList: document.getElementById('plan-list'),
+        doingGroup: document.getElementById('doing-group'),
+        doingCount: document.getElementById('doing-count'),
+        doingList: document.getElementById('doing-list'),
         doneGroup: document.getElementById('done-group'),
         doneCount: document.getElementById('done-count'),
         doneList: document.getElementById('done-list')
@@ -1118,16 +1126,6 @@
         const actions = document.createElement('div')
         actions.className = 'row-actions'
 
-        const start = document.createElement('button')
-        start.className = 'action start'
-        start.type = 'button'
-        start.textContent = '开始'
-        start.title = '把详细提示词写入当前聊天输入框'
-        start.setAttribute('aria-label', '开始计划：' + plan.title)
-        start.addEventListener('click', () => {
-          void startPlan(plan, start)
-        })
-
         const remove = document.createElement('button')
         remove.className = 'action delete'
         remove.type = 'button'
@@ -1138,25 +1136,63 @@
           void deletePlan(plan)
         })
 
-        actions.append(start, remove)
+        if (planStatusOf(plan) === 'todo') {
+          const start = document.createElement('button')
+          start.className = 'action start'
+          start.type = 'button'
+          start.textContent = '开始'
+          start.title = '写入详细提示词，并移入进行中'
+          start.setAttribute('aria-label', '开始计划：' + plan.title)
+          start.addEventListener('click', () => {
+            void startPlan(plan, start)
+          })
+          actions.append(start)
+        } else if (planStatusOf(plan) === 'doing') {
+          const back = document.createElement('button')
+          back.className = 'action'
+          back.type = 'button'
+          back.textContent = '退回'
+          back.title = '移回待办'
+          back.setAttribute('aria-label', '退回待办：' + plan.title)
+          back.addEventListener('click', () => {
+            void setPlanStatus(plan, 'todo', back)
+          })
+          actions.append(back)
+        }
+
+        actions.append(remove)
         row.append(checkbox, title, actions)
         return row
+      }
+
+      function planStatusOf(plan) {
+        if (plan.status === 'doing') return 'doing'
+        if (plan.status === 'done' || plan.done) return 'done'
+        return 'todo'
       }
 
       function render() {
         hideTip()
         closeMenu()
-        const active = plans.filter((plan) => !plan.done).sort(comparePlans)
-        const completed = plans.filter((plan) => plan.done).sort(comparePlans)
+        const todo = plans.filter((plan) => planStatusOf(plan) === 'todo').sort(comparePlans)
+        const doing = plans.filter((plan) => planStatusOf(plan) === 'doing').sort(comparePlans)
+        const completed = plans.filter((plan) => planStatusOf(plan) === 'done').sort(comparePlans)
+        const open = todo.length + doing.length
 
-        elements.count.textContent = active.length + ' 待办'
-        elements.planList.replaceChildren(...active.map(buildRow))
+        elements.count.textContent =
+          doing.length > 0
+            ? todo.length + ' 待办 · ' + doing.length + ' 进行中'
+            : todo.length + ' 待办'
+        elements.planList.replaceChildren(...todo.map(buildRow))
+        elements.doingList.replaceChildren(...doing.map(buildRow))
+        elements.doingCount.textContent = String(doing.length)
+        elements.doingGroup.hidden = doing.length === 0
         elements.doneList.replaceChildren(...completed.map(buildRow))
         elements.doneCount.textContent = String(completed.length)
         elements.doneGroup.hidden = completed.length === 0
         elements.empty.hidden = plans.length !== 0
-        elements.allDone.hidden = !(active.length === 0 && completed.length > 0)
-        document.title = plans.length > 0 ? '计划 (' + active.length + ')' : '计划'
+        elements.allDone.hidden = !(open === 0 && completed.length > 0)
+        document.title = plans.length > 0 ? '计划 (' + open + ')' : '计划'
       }
 
       async function planRequest(name, input) {
@@ -1246,6 +1282,31 @@
         } catch (error) {
           setStatus(error.message, 'error')
           await reloadPlans()
+        }
+      }
+
+      async function setPlanStatus(plan, status, button = null) {
+        if (button) button.disabled = true
+        try {
+          await mutatePlan('update-plan', { id: plan.id, status }, plan.projectKey || null)
+          setStatus(
+            status === 'done' ? '已标记完成。' : status === 'doing' ? '已移入进行中。' : '已移回待办。',
+            'success'
+          )
+        } catch (error) {
+          setStatus(error.message, 'error')
+          await reloadPlans()
+        } finally {
+          if (button) button.disabled = false
+        }
+      }
+
+      async function promoteToDoing(plan) {
+        if (planStatusOf(plan) !== 'todo') return
+        try {
+          await mutatePlan('update-plan', { id: plan.id, status: 'doing' }, plan.projectKey || null)
+        } catch {
+          // The prompt already reached the chat; a failed status move must not read as a failed start.
         }
       }
 
@@ -1431,6 +1492,7 @@
               'success'
             )
           }
+          await promoteToDoing(plan)
         } catch (error) {
           const code =
             error && typeof error === 'object' && typeof error.code === 'string'

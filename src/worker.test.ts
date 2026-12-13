@@ -30,6 +30,9 @@ const existingPlan = {
   createdAt: 100
 }
 
+// What a legacy record looks like after the worker normalizes it.
+const migratedPlan = { ...existingPlan, status: 'done' as const }
+
 test('parseAddPlanInput rejects an empty title or prompt', () => {
   const withoutTitle = worker.parseAddPlanInput({ prompt: '做点什么' })
   assert.equal(withoutTitle.ok, false)
@@ -54,7 +57,8 @@ test('parseAddPlanInput keeps multi-line Chinese prompts', () => {
     parsed.value.prompt,
     '复现登录失败：\n1. 打开登录页\n2. 提交空表单\n修复后补充测试。'
   )
-  assert.deepEqual(Object.keys(parsed.value).sort(), ['prompt', 'title'])
+  assert.deepEqual(Object.keys(parsed.value).sort(), ['prompt', 'status', 'title'])
+  assert.equal(parsed.value.status, 'todo')
 })
 
 test('add-plan appends without changing existing plans or their done state', async () => {
@@ -80,7 +84,7 @@ test('add-plan appends without changing existing plans or their done state', asy
 
   const stored = storedUnassigned(host)
   assert.equal(stored.length, 2)
-  assert.deepEqual(stored[0], existingPlan)
+  assert.deepEqual(stored[0], migratedPlan)
   assert.equal(stored[1].id, added.plan.id)
   assert.equal(stored[1].prompt, '中文第一行\n中文第二行')
 
@@ -117,7 +121,7 @@ test('remove-plan deletes only the named plan', async () => {
   }
   assert.equal(removed.ok, true)
   assert.equal(removed.count, 1)
-  assert.deepEqual(storedUnassigned(host), [existingPlan])
+  assert.deepEqual(storedUnassigned(host), [migratedPlan])
 
   const missing = (await mounted.request('remove-plan', { id: 'not-there' })) as {
     ok: boolean
@@ -329,11 +333,37 @@ test('reading a legacy array migrates it once to unassigned and discards scope',
   const mounted = await mountWorker(worker, { host })
   const result = await mounted.request('list-plans') as any
   assert.equal(result.project, null)
-  assert.deepEqual(result.plans, [existingPlan])
+  assert.deepEqual(result.plans, [migratedPlan])
   const migrated = host.data().storage[worker.PLAN_STORAGE_KEY]
-  assert.deepEqual(storedUnassigned(host), [existingPlan])
+  assert.deepEqual(storedUnassigned(host), [migratedPlan])
   await mounted.request('list-plans')
   assert.deepEqual(host.data().storage[worker.PLAN_STORAGE_KEY], migrated)
+})
+
+test('status keeps todo, doing and done in sync with the legacy done flag', async () => {
+  const host = testHost({
+    [worker.PLAN_STORAGE_KEY]: [existingPlan, { ...existingPlan, id: 'legacy-todo', done: false }]
+  })
+  const mounted = await mountWorker(worker, { host })
+
+  const listed = await mounted.request('list-plans') as any
+  assert.deepEqual(listed.plans.map((plan: any) => plan.status), ['done', 'todo'])
+
+  const doing = await mounted.request('update-plan', { id: 'legacy-todo', status: 'doing' }) as any
+  assert.equal(doing.ok, true)
+  assert.equal(doing.plan.status, 'doing')
+  assert.equal(doing.plan.done, false)
+
+  const backToTodo = await mounted.request('update-plan', { id: 'legacy-todo', status: 'todo' }) as any
+  assert.equal(backToTodo.plan.status, 'todo')
+
+  const finished = await mounted.request('update-plan', { id: 'legacy-todo', done: true }) as any
+  assert.equal(finished.plan.status, 'done')
+  assert.equal(finished.plan.done, true)
+
+  const rejected = await mounted.request('update-plan', { id: 'legacy-todo', status: 'paused' }) as any
+  assert.equal(rejected.ok, false)
+  assert.equal(rejected.code, 'invalid_status')
 })
 
 test('default follows project ID and both worktrees share its bucket while projects stay isolated', async () => {

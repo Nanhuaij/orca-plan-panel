@@ -26,7 +26,7 @@ function printUsage() {
   node scripts/plan-cli.mjs add --data-file <JSON 文件>
   node scripts/plan-cli.mjs list [--project <项目 ID、名称或 unassigned>] [--host <主机 ID>]
   node scripts/plan-cli.mjs move --id <计划 ID> [--project <目标项目或 unassigned>] [--host <主机 ID>]
-  node scripts/plan-cli.mjs update --id <计划 ID> [--title "<新标题>"] [--prompt "<新提示词>"] [--prompt-file <UTF-8 文件>] [--done true|false]
+  node scripts/plan-cli.mjs update --id <计划 ID> [--title "<新标题>"] [--prompt "<新提示词>"] [--prompt-file <UTF-8 文件>] [--status todo|doing|done] [--done true|false]
   node scripts/plan-cli.mjs remove --id <计划 ID>
   node scripts/plan-cli.mjs open
 
@@ -38,6 +38,7 @@ function printUsage() {
   --environment <选择器>   指定 Orca 环境；默认使用当前环境或 local
   --plugin <插件 key>      默认 ${DEFAULT_PLUGIN}；找不到时按插件 id 自动匹配（兼容其他 publisher）
   --panel <面板 id>        默认 ${DEFAULT_PANEL}
+  --status <todo|doing|done>  计划状态；--done 仍可用，等价于 done 或 todo
   --timeout-ms <毫秒>      默认 ${DEFAULT_TIMEOUT_MS}
   --json                   保留给机器调用；本入口始终输出 JSON
 
@@ -402,7 +403,22 @@ async function buildAddPayload(args) {
     fail('prompt_too_long', `提示词过长，最多 ${MAX_PROMPT_LENGTH} 个字符。`)
     return null
   }
-  return { title, prompt }
+  let status = ''
+  const statusValue = source.status ?? args.status
+  if (statusValue !== undefined && statusValue !== null && statusValue !== '') {
+    status = normalizeStatusArg(statusValue)
+    if (!status) {
+      fail('invalid_status', '--status 只能是 todo、doing 或 done。')
+      return null
+    }
+  }
+  return status ? { title, prompt, status } : { title, prompt }
+}
+
+function normalizeStatusArg(value) {
+  if (typeof value !== 'string') return ''
+  const text = value.trim().toLowerCase()
+  return text === 'todo' || text === 'doing' || text === 'done' ? text : ''
 }
 
 function projectArgs(args) {
@@ -558,6 +574,19 @@ async function buildUpdatePayload(args) {
       return null
     }
     payload.done = done
+    payload.status = done ? 'done' : 'todo'
+    hasChange = true
+  }
+
+  const statusValue = source.status ?? args.status
+  if (statusValue !== undefined && statusValue !== null && statusValue !== '') {
+    const status = normalizeStatusArg(statusValue)
+    if (!status) {
+      fail('invalid_status', '--status 只能是 todo、doing 或 done。')
+      return null
+    }
+    payload.status = status
+    payload.done = status === 'done'
     hasChange = true
   }
 
@@ -774,9 +803,20 @@ async function resolvePluginKey(requested, args) {
 }
 
 const COMMAND_FLAGS = {
-  add: ['title', 'prompt', 'prompt-file', 'data', 'data-file', 'project', 'host'],
+  add: ['title', 'prompt', 'prompt-file', 'data', 'data-file', 'status', 'project', 'host'],
   list: ['project', 'host'],
-  update: ['id', 'title', 'prompt', 'prompt-file', 'data', 'data-file', 'done', 'project', 'host'],
+  update: [
+    'id',
+    'title',
+    'prompt',
+    'prompt-file',
+    'data',
+    'data-file',
+    'done',
+    'status',
+    'project',
+    'host'
+  ],
   move: ['id', 'project', 'host', 'from-project', 'from-host'],
   remove: ['id', 'project', 'host'],
   rm: ['id', 'project', 'host'],
