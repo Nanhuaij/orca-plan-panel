@@ -888,6 +888,28 @@ export class UiaHelperClient {
     waiter.resolve(parsed)
   }
 
+  /**
+   * End the helper and settle everything that was queued on it. A helper runs its
+   * ops one after another, so a timed-out op would still be executed later: killing
+   * the process is the only way a stuck write cannot land after the caller already
+   * fell back to pasting the prompt by hand.
+   */
+  private abortProcess(proc: ChildProcessWithoutNullStreams, reason: Error): void {
+    if (this.child === proc) this.child = null
+    for (const [id, waiter] of [...this.pending.entries()]) {
+      if (waiter.proc !== proc) continue
+      clearTimeout(waiter.timer)
+      waiter.reject(reason)
+      this.pending.delete(id)
+    }
+    proc.exitCode ??= 1
+    try {
+      proc.kill()
+    } catch {
+      // The process may already be gone; nothing left to stop.
+    }
+  }
+
   private cleanupProcess(proc: ChildProcessWithoutNullStreams, reason: Error): void {
     if (this.child === proc) {
       this.child = null
@@ -914,8 +936,7 @@ export class UiaHelperClient {
       const timer = setTimeout(() => {
         const current = this.pending.get(id)
         if (!current || current.proc !== proc) return
-        this.pending.delete(id)
-        reject(new Error(`UIA 助手响应超时 (${op}, ${timeoutMs}ms)`))
+        this.abortProcess(proc, new Error(`UIA 助手响应超时 (${op}, ${timeoutMs}ms)`))
       }, timeoutMs)
 
       this.pending.set(id, { proc, resolve, reject, timer })
@@ -923,9 +944,7 @@ export class UiaHelperClient {
         if (!error) return
         const waiter = this.pending.get(id)
         if (!waiter || waiter.proc !== proc) return
-        this.pending.delete(id)
-        clearTimeout(waiter.timer)
-        waiter.reject(error)
+        this.abortProcess(proc, error)
       })
     })
   }

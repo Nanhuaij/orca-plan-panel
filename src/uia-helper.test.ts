@@ -97,3 +97,45 @@ test('a half line from the dead helper cannot corrupt the new helper output', as
 
   client.dispose()
 })
+
+test('a timed-out write kills the helper so the queued op cannot run later', async () => {
+  const { client, procs } = makeClient()
+
+  const write = client.request('write', { prompt: '提示词' }, 60).then(
+    () => 'resolved',
+    (error: Error) => error
+  )
+  // Queued behind the write on the same helper: it must not outlive the timeout either.
+  const queued = client.request('ping', {}, 5_000).then(
+    () => 'resolved',
+    (error: Error) => error
+  )
+
+  assert.equal(procs.length, 1)
+  const proc1 = procs[0]!
+  assert.equal(proc1.writes.length, 2)
+
+  const writeError = await write
+  const queuedError = await queued
+  assert.ok(writeError instanceof Error)
+  assert.match(writeError.message, /超时/u)
+  assert.ok(queuedError instanceof Error)
+  assert.match(queuedError.message, /超时/u)
+
+  // The only way a queued write cannot land later is that the helper is gone.
+  assert.equal(proc1.killed, true)
+  assert.equal(proc1.exitCode !== null, true)
+
+  // A late reply from the killed helper resolves nothing.
+  proc1.stdout.emit('data', reply(1, 'late'))
+
+  // The next call starts a fresh helper and works normally.
+  const next = client.request('ping', {}, 5_000)
+  assert.equal(procs.length, 2)
+  const proc2 = procs[1]!
+  proc2.stdout.emit('data', reply(3, 'pong'))
+  const answer = (await next) as { ok: boolean; value: string }
+  assert.equal(answer.value, 'pong')
+
+  client.dispose()
+})
