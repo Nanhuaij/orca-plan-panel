@@ -801,6 +801,8 @@
       const moreKey = 'more'
       let loadGeneration = 0
       let editPlanInFlight = false
+      let saveInFlight = false
+      let importInFlight = false
 
       function projectLabel(entry, showHost = false) {
         if (!entry) return '未关联'
@@ -907,9 +909,9 @@
 
       function setStatus(message, tone, options) {
         clearTimeout(statusTimer)
+        elements.status.hidden = !message
         elements.status.textContent = message
         elements.status.dataset.tone = tone || 'info'
-        elements.status.hidden = !message
         if (message && !(options && options.sticky)) {
           statusTimer = window.setTimeout(
             () => {
@@ -921,13 +923,79 @@
         }
       }
 
-      const planTip = document.createElement('div')
-      planTip.className = 'plan-tip'
-      planTip.setAttribute('role', 'tooltip')
-      document.body.append(planTip)
-
+      let planTip = null
       let tipShowTimer = 0
       let tipHideTimer = 0
+
+      function tipSetTimeout(callback, delay) {
+        if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+          return window.setTimeout(callback, delay)
+        }
+        return typeof setTimeout === 'function' ? setTimeout(callback, delay) : 0
+      }
+
+      function tipClearTimeout(id) {
+        if (!id) return
+        if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+          window.clearTimeout(id)
+          return
+        }
+        if (typeof clearTimeout === 'function') clearTimeout(id)
+      }
+
+      function tipViewport() {
+        const width =
+          typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+            ? window.innerWidth
+            : document.documentElement?.clientWidth || 0
+        const height =
+          typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+            ? window.innerHeight
+            : document.documentElement?.clientHeight || 0
+        return { width, height }
+      }
+
+      function isInsideTip(node) {
+        if (!planTip || !node) return false
+        return node === planTip || (typeof planTip.contains === 'function' && planTip.contains(node))
+      }
+
+      function onTipScroll(event) {
+        if (isInsideTip(event && event.target)) return
+        hideTip()
+      }
+
+      function hideTipNow() {
+        tipClearTimeout(tipShowTimer)
+        tipClearTimeout(tipHideTimer)
+        if (!planTip) return
+        planTip.removeAttribute('data-open')
+        planTip.removeAttribute('data-scroll')
+        planTip.style.left = ''
+        planTip.style.top = ''
+        planTip.replaceChildren()
+      }
+
+      function ensureTip() {
+        if (planTip) return planTip
+        const host = document.body || document.documentElement
+        if (!host || typeof host.append !== 'function') return null
+        const node = document.createElement('div')
+        node.className = 'plan-tip'
+        node.setAttribute('role', 'tooltip')
+        host.append(node)
+        node.addEventListener('mouseenter', () => tipClearTimeout(tipHideTimer))
+        node.addEventListener('mouseleave', hideTip)
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('scroll', onTipScroll, true)
+          window.addEventListener('resize', hideTip)
+        }
+        if (typeof document.addEventListener === 'function') {
+          document.addEventListener('mousedown', hideTipNow, true)
+        }
+        planTip = node
+        return node
+      }
 
       function formatPlanTime(plan) {
         const created = Number(plan && plan.createdAt)
@@ -965,40 +1033,46 @@
         return [head, meta, body]
       }
 
-      function placeTip(row) {
+      function placeTip(tip, row) {
         const rect = row.getBoundingClientRect()
+        const view = tipViewport()
         const margin = 8
-        const width = planTip.offsetWidth
-        const height = planTip.offsetHeight
-        const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - width - margin))
+        const width = tip.offsetWidth || 0
+        const height = tip.offsetHeight || 0
+        const maxLeft = Math.max(margin, view.width - width - margin)
+        const left = Math.min(Math.max(margin, rect.left), maxLeft)
         let top = rect.bottom + 6
-        if (top + height > window.innerHeight - margin) {
+        if (top + height > view.height - margin) {
           const above = rect.top - height - 6
-          top = above >= margin ? above : Math.max(margin, window.innerHeight - height - margin)
+          top = above >= margin ? above : Math.max(margin, view.height - height - margin)
         }
-        planTip.style.left = Math.round(left) + 'px'
-        planTip.style.top = Math.round(top) + 'px'
+        tip.style.left = Math.round(left) + 'px'
+        tip.style.top = Math.round(top) + 'px'
       }
 
       function showTip(plan, row) {
-        window.clearTimeout(tipShowTimer)
-        window.clearTimeout(tipHideTimer)
-        tipShowTimer = window.setTimeout(() => {
-          if (!row.isConnected) return
-          planTip.replaceChildren(...buildTipNodes(plan))
-          planTip.setAttribute('data-open', 'true')
-          planTip.setAttribute(
+        tipClearTimeout(tipShowTimer)
+        tipClearTimeout(tipHideTimer)
+        tipShowTimer = tipSetTimeout(() => {
+          if (!row || row.isConnected === false) return
+          const tip = ensureTip()
+          if (!tip) return
+          tip.replaceChildren(...buildTipNodes(plan))
+          tip.setAttribute('data-open', 'true')
+          tip.setAttribute(
             'data-scroll',
-            planTip.scrollHeight > planTip.clientHeight + 2 ? 'true' : 'false'
+            tip.scrollHeight > tip.clientHeight + 2 ? 'true' : 'false'
           )
-          placeTip(row)
+          placeTip(tip, row)
         }, 200)
       }
 
       function hideTip() {
-        window.clearTimeout(tipShowTimer)
-        window.clearTimeout(tipHideTimer)
-        tipHideTimer = window.setTimeout(() => {
+        tipClearTimeout(tipShowTimer)
+        if (!planTip) return
+        tipClearTimeout(tipHideTimer)
+        tipHideTimer = tipSetTimeout(() => {
+          if (!planTip) return
           planTip.removeAttribute('data-open')
           planTip.removeAttribute('data-scroll')
           planTip.style.left = ''
@@ -1006,13 +1080,6 @@
           planTip.replaceChildren()
         }, 120)
       }
-
-      planTip.addEventListener('mouseenter', () => window.clearTimeout(tipHideTimer))
-      planTip.addEventListener('mouseleave', hideTip)
-      window.addEventListener('scroll', hideTip, true)
-      window.addEventListener('resize', hideTip)
-      document.addEventListener('mousedown', hideTip, true)
-
       function buildRow(plan) {
         const row = document.createElement('li')
         row.className = 'plan-row'
@@ -1078,6 +1145,7 @@
 
       function render() {
         hideTip()
+        closeMenu()
         const active = plans.filter((plan) => !plan.done).sort(comparePlans)
         const completed = plans.filter((plan) => plan.done).sort(comparePlans)
 
@@ -1103,6 +1171,14 @@
         for (const button of [elements.addToggle, elements.importToggle, elements.editPlan]) {
           button.disabled = true
         }
+      }
+
+      function unlockSelection() {
+        elements.main.inert = false
+        elements.project.disabled = false
+        elements.addToggle.disabled = false
+        elements.importToggle.disabled = false
+        elements.editPlan.disabled = editPlanInFlight
       }
 
       function resetForms() {
@@ -1142,13 +1218,11 @@
           renderProjectSelect()
           render()
           if (elements.projectDialog.open) renderProjectOptions()
-          elements.main.inert = false
-          elements.project.disabled = false
-          elements.addToggle.disabled = false
-          elements.importToggle.disabled = false
-          elements.editPlan.disabled = editPlanInFlight
+          unlockSelection()
         } catch (error) {
-          if (generation === loadGeneration) setStatus(error.message, 'error')
+          if (generation !== loadGeneration) return
+          unlockSelection()
+          setStatus(error.message, 'error')
         }
       }
 
@@ -1185,6 +1259,7 @@
       }
 
       async function savePlan() {
+        if (saveInFlight) return
         const title = elements.title.value.trim()
         const prompt = elements.prompt.value.trim()
         if (!title) {
@@ -1198,6 +1273,7 @@
           return
         }
 
+        saveInFlight = true
         elements.savePlan.disabled = true
         const id = editingId
         const projectKey = selectedProjectKey
@@ -1213,6 +1289,7 @@
         } catch (error) {
           setStatus(error.message, 'error')
         } finally {
+          saveInFlight = false
           elements.savePlan.disabled = false
         }
       }
@@ -1237,6 +1314,7 @@
       }
 
       async function importPlans() {
+        if (importInFlight) return
         const lines = parseImportLines(elements.importText.value)
         if (lines.length === 0) {
           setStatus('清单里没有可导入的内容。', 'error')
@@ -1244,6 +1322,7 @@
           return
         }
 
+        importInFlight = true
         elements.saveImport.disabled = true
         try {
           const items = lines.map((line) => ({ title: line, prompt: line }))
@@ -1254,6 +1333,7 @@
         } catch (error) {
           setStatus(error.message, 'error')
         } finally {
+          importInFlight = false
           elements.saveImport.disabled = false
         }
       }
@@ -1553,10 +1633,15 @@
         if (event.key !== 'Escape') return
         if (!elements.menu.hidden) {
           closeMenu()
-        } else if (!elements.projectDialog.open && !elements.addPanel.hidden) {
+          return
+        }
+        if (elements.projectDialog.open) return
+        if (!elements.addPanel.hidden) {
           hideAdd()
           elements.addToggle.focus()
-        } else if (!elements.importPanel.hidden) {
+          return
+        }
+        if (!elements.importPanel.hidden) {
           hideImport()
           elements.importToggle.focus()
         }

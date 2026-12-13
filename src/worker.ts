@@ -231,6 +231,15 @@ function projectKey(project: Project | null): string {
   return project ? JSON.stringify([project.hostId, project.projectId]) : UNASSIGNED
 }
 
+function normalizeProject(value: unknown): Project | null {
+  const record = asRecord(value)
+  const hostId = typeof record.hostId === 'string' ? record.hostId.trim() : ''
+  const projectId = typeof record.projectId === 'string' ? record.projectId.trim() : ''
+  if (!hostId || !projectId) return null
+  const name = typeof record.name === 'string' && record.name.trim() ? record.name : projectId
+  return { projectId, hostId, name }
+}
+
 function decodeStore(value: unknown): PlanStore {
   if (value === null || value === undefined) return { version: 2, buckets: {} }
   if (Array.isArray(value)) {
@@ -244,7 +253,25 @@ function decodeStore(value: unknown): PlanStore {
       Array.isArray(record.buckets)) {
     throw new Error('无法识别计划存储格式。')
   }
-  return value as PlanStore
+  // v2 is trusted by no one: every bucket and plan is normalized so one bad row
+  // cannot make every handler throw, and ids stay unique across buckets.
+  const buckets: Record<string, Bucket> = {}
+  const seen = new Set<string>()
+  for (const [key, rawBucket] of Object.entries(record.buckets as Record<string, unknown>)) {
+    if (typeof key !== 'string' || !key) continue
+    const bucket = asRecord(rawBucket)
+    const plans = sanitizePlanList(bucket.plans).filter((plan) => {
+      if (seen.has(plan.id)) return false
+      seen.add(plan.id)
+      return true
+    })
+    const updatedAt =
+      typeof bucket.updatedAt === 'number' && Number.isFinite(bucket.updatedAt)
+        ? bucket.updatedAt
+        : Date.now()
+    buckets[key] = { project: normalizeProject(bucket.project), plans, updatedAt }
+  }
+  return { version: 2, buckets }
 }
 
 function findPlan(store: PlanStore, id: string) {
@@ -257,7 +284,16 @@ function findPlan(store: PlanStore, id: string) {
 
 function putBucket(store: PlanStore, project: Project | null, plans: StoredPlan[]) {
   // Keep the identity and last known name even after the last plan is moved or removed.
-  store.buckets[projectKey(project)] = { project, plans, updatedAt: Date.now() }
+  putBucketAt(store, projectKey(project), project, plans)
+}
+
+function putBucketAt(
+  store: PlanStore,
+  key: string,
+  project: Project | null,
+  plans: StoredPlan[]
+) {
+  store.buckets[key] = { project, plans, updatedAt: Date.now() }
 }
 
 function failure(code: string, message: string) {
@@ -1393,7 +1429,25 @@ export default function activate(orca: OrcaWorkerApi): void {
   function withStore<T>(action: (store: PlanStore) => T | Promise<T>): Promise<T> {
     const work = storageQueue.then(async () => {
       const raw = await orca.storage.get(PLAN_STORAGE_KEY)
-      const store = decodeStore(raw)
+      let store: PlanStore
+      try {
+        store = decodeStore(raw)
+      } catch (error) {
+        // Never leave the panel stuck: keep a copy of what could not be read, then
+        // start clean so the next call can succeed.
+        try {
+          await orca.storage.set(`${PLAN_STORAGE_KEY}.corrupt`, raw)
+        } catch {
+          // Best effort only: the backup must not block the rebuild.
+        }
+        store = { version: 2, buckets: {} }
+        await saveStore(store)
+        return failure(
+          'storage_rebuilt',
+          '计划存储无法解析，已把原数据备份到同名 .corrupt 键并重建为空存储。' +
+            (error instanceof Error ? `（${error.message}）` : '')
+        ) as unknown as T
+      }
       if (Array.isArray(raw)) await saveStore(store)
       return action(store)
     })
@@ -1771,10 +1825,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const selected = resolveProject(catalog, record)
     if (!selected.ok) return selected
     const { key, project } = selected.entry
+    if (selected.entry.isBot) {
+      return failure('invalid_project', '不能把计划移动到 bot 汇总视图，请选择具体项目。')
+    }
     if (key === found.key) return failure('same_project', '这条计划已经在目标项目中。')
     const plans = [...(store.buckets[key]?.plans ?? []), found.plan]
-    putBucket(store, found.bucket.project, found.bucket.plans.filter((plan) => plan.id !== found.plan.id))
-    putBucket(store, project, plans)
+    putBucketAt(store, found.key, found.bucket.project, found.bucket.plans.filter((plan) => plan.id !== found.plan.id))
+    putBucketAt(store, key, project, plans)
     await saveStore(store)
     return { ok: true, plan: found.plan, project, projectKey: key, count: plans.length }
   }))

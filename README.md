@@ -35,7 +35,7 @@ orca plugin install Nanhuaij/orca-plan-panel
 
 ## Project Structure
 
-- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.2`)
+- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.3`)
 - `src/worker.ts` — Trusted worker backend
 - `src/uia-helper.ps1` — PowerShell UIA helper
 - `panel/index.html` — Sidebar panel UI

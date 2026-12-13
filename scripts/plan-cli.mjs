@@ -11,6 +11,10 @@ const DEFAULT_PANEL = 'plan-panel'
 const MAX_TITLE_LENGTH = 200
 const MAX_PROMPT_LENGTH = 20_000
 const DEFAULT_TIMEOUT_MS = 60_000
+// Orca answers `plugin dev request` up to 30s after its own --timeout-ms (worker
+// cold start). Killing the child sooner hides the platform's precise error and can
+// turn a write that already committed into a "timeout, retry" duplicate.
+const ORCA_GRACE_MS = 25_000
 const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 
 function printUsage() {
@@ -50,6 +54,10 @@ function parseArgs(argv) {
   const args = { __proto__: null, _: [] }
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]
+    if (token === '-h') {
+      args.help = true
+      continue
+    }
     if (!token.startsWith('--')) {
       args._.push(token)
       continue
@@ -159,7 +167,7 @@ async function runOrca(argv, args) {
   try {
     const { stdout, stderr } = await execFileAsync(orcaCommand(), argv, {
       encoding: 'utf8',
-      timeout: timeoutMs(args),
+      timeout: timeoutMs(args) + ORCA_GRACE_MS,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true
     })
@@ -169,7 +177,12 @@ async function runOrca(argv, args) {
     const stderr = typeof error.stderr === 'string' ? error.stderr : String(error.stderr ?? '')
     const parsed = parseJson(stdout)
     const failure = parsed?.error ?? parsed
+    const requestCode =
+      failure && failure.data && typeof failure.data.requestCode === 'string'
+        ? failure.data.requestCode
+        : ''
     const code =
+      requestCode ||
       (failure && typeof failure.code === 'string' && failure.code) ||
       (typeof error.code === 'string' && error.code) ||
       (error.killed ? 'timeout' : 'orca_failed')
@@ -191,7 +204,7 @@ function explainOrcaError(error) {
   if (code === 'ETIMEDOUT' || code === 'timeout' || code === 'request_timeout') {
     return {
       code: 'timeout',
-      message: '计划栏响应超时。请确认 Orca 正在运行，或稍后重试。'
+      message: '计划栏响应超时，写入结果未知：请先运行 list 核对，确认没有再重试（不要直接重试）。'
     }
   }
   if (code === 'unknown_method') {
@@ -269,7 +282,7 @@ async function request(plugin, name, data, args) {
   return unwrapped
 }
 
-async function checkTarget(plugin, args) {
+async function checkTarget(plugin, args, options = {}) {
   const target = targetLabel(args)
   let result
   try {
@@ -302,7 +315,7 @@ async function checkTarget(plugin, args) {
     )
     return null
   }
-  if (found.isDev !== true) {
+  if (found.isDev !== true && options.requireDev !== false) {
     fail(
       'target_not_dev',
       `计划栏 ${found.pluginKey} 已安装但不是开发插件（目标：${target}）。Orca 只允许调用开发插件的 worker，安装版无法被本入口写入。修复：把插件源码目录注册为开发文件夹 —— orca plugin dev load "<源码目录>"（先用 --json 运行，按返回的 --approve <fingerprint> 重试；当前入口所在目录：${PLUGIN_DIR}）。没有写入任何地方。`,
@@ -720,7 +733,7 @@ async function commandMove(plugin, args) {
 }
 
 async function commandOpen(plugin, panel, args) {
-  const target = await checkTarget(plugin, args)
+  const target = await checkTarget(plugin, args, { requireDev: false })
   if (!target) return
   try {
     await runOrca(
@@ -760,6 +773,28 @@ async function resolvePluginKey(requested, args) {
   return requested
 }
 
+const COMMAND_FLAGS = {
+  add: ['title', 'prompt', 'prompt-file', 'data', 'data-file', 'project', 'host'],
+  list: ['project', 'host'],
+  update: ['id', 'title', 'prompt', 'prompt-file', 'data', 'data-file', 'done', 'project', 'host'],
+  move: ['id', 'project', 'host', 'from-project', 'from-host'],
+  remove: ['id', 'project', 'host'],
+  rm: ['id', 'project', 'host'],
+  open: ['panel']
+}
+const COMMON_FLAGS = ['environment', 'plugin', 'panel', 'timeout-ms', 'json', 'help', 'h']
+
+function validateFlags(command, args) {
+  const allowed = new Set([...(COMMAND_FLAGS[command] ?? []), ...COMMON_FLAGS])
+  const unknown = Object.keys(args).filter((key) => key !== '_' && !allowed.has(key))
+  if (unknown.length === 0) return true
+  fail(
+    'invalid_arguments',
+    `未知参数：${unknown.map((key) => '--' + key).join('、')}。运行 --help 查看支持的命令与参数。`
+  )
+  return false
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const command = typeof args._[0] === 'string' ? args._[0] : ''
@@ -768,9 +803,31 @@ async function main() {
   const panel =
     typeof args.panel === 'string' && args.panel.trim() ? args.panel.trim() : DEFAULT_PANEL
 
-  if (!command || args.help || args.h) {
+  const wantsHelp = args.help === true || command === 'help'
+  if (!command || wantsHelp) {
     printUsage()
-    if (!command) process.exitCode = 1
+    if (!command && !wantsHelp) process.exitCode = 1
+    return
+  }
+  if (!validateFlags(command, args)) return
+  const usesData = typeof args.data === 'string' || typeof args['data-file'] === 'string'
+  const usesFields =
+    typeof args.title === 'string' ||
+    typeof args.prompt === 'string' ||
+    typeof args['prompt-file'] === 'string'
+  if (usesData && usesFields) {
+    fail(
+      'invalid_arguments',
+      '--data/--data-file 不能与 --title/--prompt/--prompt-file 同时使用（JSON 会覆盖显式参数）。'
+    )
+    return
+  }
+  if (typeof args.host === 'string' && typeof args.project !== 'string') {
+    fail('invalid_arguments', '--host 需要与 --project 一起使用。')
+    return
+  }
+  if (args['timeout-ms'] === true) {
+    fail('invalid_arguments', '--timeout-ms 需要一个毫秒数。')
     return
   }
   const plugin = await resolvePluginKey(requestedPlugin, args)
