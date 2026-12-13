@@ -1310,12 +1310,40 @@ function oneLine(value: string, maxLength: number): string {
   return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 1)}…`
 }
 
-export function buildEditPlanPrompt(plans: readonly StoredPlan[], chat: ChatTarget, project: Project | null = null): string {
+export type EditPromptMember = {
+  projectKey: string
+  projectName: string
+  project: Project | null
+}
+
+export function buildEditPlanPrompt(
+  plans: readonly StoredPlan[],
+  chat: ChatTarget,
+  project: Project | null = null,
+  members: readonly EditPromptMember[] = []
+): string {
   const sorted = [...plans].sort((a, b) => a.createdAt - b.createdAt)
   const shown = sorted.slice(0, 40)
+  const memberById = new Map<string, EditPromptMember>()
+  for (const member of members) memberById.set(member.projectKey, member)
+  const usableMembers = members.filter((member) => member.project)
+  // A bot groups several projects: one project selector for the whole list is a
+  // lie, so every plan is scoped to the project that actually holds it.
+  const grouped = usableMembers.length > 0 && !project
+
+  const scopeOf = (plan: StoredPlan): string => {
+    const record = plan as StoredPlan & { projectKey?: string; projectName?: string }
+    const member = record.projectKey ? memberById.get(record.projectKey) : undefined
+    const name = member?.projectName || member?.project?.name || record.projectName || ''
+    if (!name) return ''
+    const id = member?.project ? `，projectId=${member.project.projectId}` : ''
+    return name + id
+  }
+
   const lines = shown.map((plan, index) => {
     const status = plan.status === 'doing' ? '进行中' : plan.done ? '已完成' : '待办'
-    return `${index + 1}. id=${plan.id} | ${status} | 标题：${oneLine(plan.title, 120)}`
+    const scope = grouped && scopeOf(plan) ? ` | 项目：${scopeOf(plan)}` : ''
+    return `${index + 1}. id=${plan.id} | ${status}${scope} | 标题：${oneLine(plan.title, 120)}`
   })
   const more =
     sorted.length > shown.length
@@ -1324,13 +1352,34 @@ export function buildEditPlanPrompt(plans: readonly StoredPlan[], chat: ChatTarg
   const empty = sorted.length === 0 ? '（当前计划栏为空）' : lines.join('\n')
   const chatLabel = chat.title || '当前聊天'
   const cli = `node ${JSON.stringify(PLAN_CLI_PATH)}`
-  const projectArgs = project
-    ? `--project ${JSON.stringify(project.projectId)} --host ${JSON.stringify(project.hostId)}`
-    : '--project unassigned'
-  const projectLabel = project
-    ? `${oneLine(project.name, 200)}（projectId=${project.projectId}，hostId=${project.hostId}）`
-    : '未关联'
-  const moveSource = projectArgs.replace('--project', '--from-project').replace('--host', '--from-host')
+
+  const memberLines = grouped
+    ? `\n可用项目（命令里的 <项目参数> 请原样替换成下面其中一行）：\n${usableMembers
+        .map(
+          (member) =>
+            `- ${member.projectName || member.project!.name}：--project ${JSON.stringify(
+              member.project!.projectId
+            )} --host ${JSON.stringify(member.project!.hostId)}`
+        )
+        .join('\n')}\n`
+    : ''
+
+  const projectArgs = grouped
+    ? '<项目参数>'
+    : project
+      ? `--project ${JSON.stringify(project.projectId)} --host ${JSON.stringify(project.hostId)}`
+      : '--project unassigned'
+  const projectLabel = grouped
+    ? `bot 汇总视图（共 ${usableMembers.length} 个项目，计划分散在下列项目中，每条计划后标注了所属项目）`
+    : project
+      ? `${oneLine(project.name, 200)}（projectId=${project.projectId}，hostId=${project.hostId}）`
+      : '未关联'
+  const moveSource = grouped
+    ? '<来源项目参数>'
+    : projectArgs.replace('--project', '--from-project').replace('--host', '--from-host')
+  const rule3 = grouped
+    ? '3. 项目边界与 ID 校验：当前是 bot 汇总视图，计划分散在多个项目。先用该计划所属项目的 <项目参数> 执行 list 确认 ID 仍属于该项目；update、remove 必须带上该计划所属项目的 <项目参数>；add 必须落到上面列出的某个具体项目，禁止使用 unassigned；不要按标题猜 ID。仅在用户明确指定移动目标时才执行 move。'
+    : '3. 项目边界与 ID 校验：只操作当前项目的计划。先用带项目参数的 list 确认 ID 仍在本项目，再按 ID 更新、删除或移动；不要按标题猜 ID。仅在用户明确指定移动目标时才执行 move。'
 
   return `【计划栏编辑指令｜由「编辑计划」按钮发送到「${chatLabel}」】
 这是编辑指令，不是一条计划。不要把这段提示词、按钮名或“编辑计划”本身新增到计划栏。
@@ -1339,7 +1388,7 @@ export function buildEditPlanPrompt(plans: readonly StoredPlan[], chat: ChatTarg
 当前项目：${projectLabel}
 当前项目的计划（共 ${sorted.length} 条）：
 ${empty}${more}
-
+${memberLines}
 可用命令（在终端执行；路径是绝对路径）：
 - 查看全部：${cli} list ${projectArgs}
 - 新增：${cli} add ${projectArgs} --title "<精简标题>" --prompt "<详细提示词>"
@@ -1354,12 +1403,11 @@ ${empty}${more}
    - 已有计划在对话中补充了新细节或需求变更，按 ID 用 update 更新标题或提示词（不涉及状态变化时不带 --done，不得改变原勾选状态）；
    - 当前列表未覆盖的新待办或后续步骤，用 add 新增，不重复添加同义条目；
    - 不随意删除与本轮对话无关的旧计划，保留未涉及条目的标题、提示词、勾选状态和创建顺序；仅在用户明确要求删除时执行 remove。
-3. 项目边界与 ID 校验：只操作当前项目的计划。先用带项目参数的 list 确认 ID 仍在本项目，再按 ID 更新、删除或移动；不要按标题猜 ID。仅在用户明确指定移动目标时才执行 move。
+${rule3}
 4. 标题与提示词格式：--title 保持一行精简（使用动宾短语，如“修复登录空表单校验”）；--prompt 须包含对话中的关键上下文、目标文件/模块与验收标准，写成可直接执行的指令，可含中文和多行。
 5. 写入校验：命令须返回 ok:true，写入还须返回 verified:true；失败就停止并报告 message，不要重复写入或改用其他存储。
 6. 回读确认：完成后用 list 回读确认，并在本聊天用中文简短报告实际新增、更新、标记完成或删除了哪些条目；不要声称改了未改的条目。`
 }
-
 async function sendChatMessage(
   sessionId: string,
   text: string
@@ -1677,22 +1725,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       const { entry } = selected
       if (entry.isBot && entry.memberKeys?.length) {
         const plans = collectAggregatedPlans(store, catalog, entry.memberKeys)
-        const primary = entry.memberKeys.length === 1
-          ? (catalog.entries.find((item) => item.key === entry.memberKeys![0])?.project ?? null)
-          : null
-        return { ok: true as const, plans, project: primary }
+        const members: EditPromptMember[] = entry.memberKeys.map((key) => {
+          const item = catalog.entries.find((candidate) => candidate.key === key)
+          const memberProject = item?.project ?? store.buckets[key]?.project ?? null
+          return { projectKey: key, projectName: memberProject?.name ?? '', project: memberProject }
+        })
+        const primary = members.length === 1 ? members[0]!.project : null
+        return { ok: true as const, plans, project: primary, members }
       }
-      return { ok: true as const, plans: store.buckets[entry.key]?.plans ?? [], project: entry.project }
+      return {
+        ok: true as const,
+        plans: store.buckets[entry.key]?.plans ?? [],
+        project: entry.project,
+        members: [] as EditPromptMember[]
+      }
     })
     if (!selection.ok) return selection
-    const { plans, project } = selection
+    const { plans, project, members } = selection
     const target = await resolveCurrentChat(helper, override, orca)
     if (!target.ok) {
       orca.log(`[edit-plan] target failed: ${target.code} ${target.message}`)
       return target
     }
 
-    const prompt = buildEditPlanPrompt(plans, target.chat, project)
+    const prompt = buildEditPlanPrompt(plans, target.chat, project, members)
     if (dryRun) {
       return {
         ok: true,

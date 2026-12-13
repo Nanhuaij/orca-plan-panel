@@ -485,6 +485,31 @@ test('edit prompt names the selected project and scopes every listed command', (
   assert.equal(prompt.includes('--scope'), false)
 })
 
+test('a bot view prompt scopes every plan to the project that holds it', () => {
+  const members = [
+    { projectKey: '["local","a"]', projectName: '甲项目', project: { projectId: 'a', hostId: 'local', name: '甲项目' } },
+    { projectKey: '["local","b"]', projectName: '乙项目', project: { projectId: 'b', hostId: 'local', name: '乙项目' } }
+  ]
+  const plans = [
+    { ...existingPlan, id: 'plan-a', done: false, status: 'todo' as const, projectKey: '["local","a"]', projectName: '甲项目' },
+    { ...existingPlan, id: 'plan-b', done: false, status: 'todo' as const, projectKey: '["local","b"]', projectName: '乙项目' }
+  ]
+  const prompt = worker.buildEditPlanPrompt(
+    plans,
+    { sessionId: 'chat', title: '主聊天', home: true },
+    null,
+    members
+  )
+
+  // The whole point: a bot view must never tell the bot to use unassigned.
+  assert.equal(prompt.includes('--project unassigned'), false)
+  assert.ok(prompt.includes('list <项目参数>'))
+  assert.ok(prompt.includes('--project "a" --host "local"'))
+  assert.ok(prompt.includes('--project "b" --host "local"'))
+  assert.ok(prompt.includes('项目：甲项目'))
+  assert.ok(prompt.includes('项目：乙项目'))
+  assert.ok(prompt.includes('禁止使用 unassigned'))
+})
 test('chooseWorkspaceChatTarget scopes by workspaceId and matches 45-char truncated titles', () => {
   const chats = [
     {
