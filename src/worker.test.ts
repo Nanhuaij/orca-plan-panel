@@ -388,6 +388,37 @@ test('default follows project ID and both worktrees share its bucket while proje
   assert.deepEqual(b.plans, [other.plan])
 })
 
+test('an id alone cannot reach a plan that lives in another project', async () => {
+  let focused = 'tree-1'
+  const host = testHost({}, {
+    'workspace.readContext': () => context(focused),
+    'workspace.list': { workspaces: [worktree('tree-1', 'a')], truncated: false },
+    'project.list': { projects: [projectA, projectB], truncated: false }
+  })
+  const mounted = await mountWorker(worker, { host })
+  const inB = await mounted.request('add-plan', { ...input, project: '乙项目' }) as any
+  assert.equal(inB.project.projectId, 'b')
+
+  // The focused workspace is project A: an id that lives in B must be refused.
+  for (const name of ['update-plan', 'remove-plan', 'get-plan']) {
+    const answer = await mounted.request(name, { id: inB.plan.id, title: '越权改名', done: true }) as any
+    assert.equal(answer.ok, false, name)
+    assert.equal(answer.code, 'plan_not_in_project', name)
+  }
+
+  const untouched = await mounted.request('list-plans', { project: '乙项目' }) as any
+  assert.deepEqual(untouched.plans.map((plan: any) => plan.title), [input.title])
+  assert.equal(untouched.plans[0].done, false)
+
+  // Naming the owning project still works.
+  const allowed = await mounted.request('update-plan', {
+    id: inB.plan.id,
+    project: '乙项目',
+    done: true
+  }) as any
+  assert.equal(allowed.ok, true)
+  assert.equal(allowed.plan.done, true)
+})
 test('a focused workspace without a project uses the same unassigned bucket as Home', async () => {
   let focused = true
   const host = testHost({}, {

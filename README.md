@@ -35,7 +35,7 @@ orca plugin install Nanhuaij/orca-plan-panel
 
 ## Project Structure
 
-- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.7`)
+- `orca-plugin.json` — Orca plugin manifest (`id`: `plan-panel`, `version`: `0.2.8`)
 - `src/worker.ts` — Trusted worker backend
 - `src/uia-helper.ps1` — PowerShell UIA helper
 - `panel/index.html` — Sidebar panel UI
@@ -55,6 +55,7 @@ node scripts/plan-cli.mjs remove --id <计划 ID>
 
 ## 说明
 
+- 更新和删除按「当前项目」定位：只给 `--id` 时不会跨项目改到别处，跨项目必须显式给 `--project`/`--host`（或先切换项目），否则返回 `plan_not_in_project`。
 - 计划有三种状态：**待办 / 进行中 / 已完成**。点某一行的「开始」会先把提示词写进当前聊天输入框，再把该计划移入进行中；进行中的行有「退回」可移回待办；勾选框标记完成。
 - 鼠标悬停在计划条目上会浮出详情：完整标题、状态、所属项目、创建时间与详细提示词（多行原样显示，过长可滚动）。
 

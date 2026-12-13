@@ -1623,9 +1623,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   ) {
     let key = selector.projectKey
     if (key === undefined) {
-      if (selector.project === undefined && selector.host === undefined) return null
+      // No selector means the project focused right now, never "any project": an
+      // id on its own must not reach a plan that lives somewhere else.
       const resolvedCatalog = catalog ?? await readProjectCatalog(store)
-      const selected = resolveProject(resolvedCatalog, selector)
+      const selected =
+        selector.project === undefined && selector.host === undefined
+          ? resolveProject(resolvedCatalog, {})
+          : resolveProject(resolvedCatalog, selector)
       if (!selected.ok) return selected
       key = selected.entry.key
       if (selected.entry.isBot && selected.entry.memberKeys?.includes(found.key)) {
@@ -1638,9 +1642,29 @@ export default function activate(orca: OrcaWorkerApi): void {
         return null
       }
     }
-    return key === found.key
-      ? null
-      : failure('plan_project_changed', '这条计划已不在选中的项目中，请刷新列表。')
+    if (key === found.key) return null
+    // An explicit selector that no longer matches is a stale selection; a missing
+    // one is an unscoped write. Callers need to tell those apart.
+    if (
+      selector.projectKey !== undefined ||
+      selector.project !== undefined ||
+      selector.host !== undefined
+    ) {
+      return failure('plan_project_changed', '这条计划已不在选中的项目中，请刷新列表。')
+    }
+    const owner = describeBucket(store, found.key)
+    const scope = describeBucket(store, typeof key === 'string' ? key : '')
+    return failure(
+      'plan_not_in_project',
+      `这条计划属于「${owner}」，不在当前作用域${scope ? `「${scope}」` : ''}中。请用 --project（和 --host）指定它所属的项目，或先切换到该项目。`
+    )
+  }
+
+  function describeBucket(store: PlanStore, key: string): string {
+    if (!key) return ''
+    if (key === UNASSIGNED) return '未关联'
+    const project = store.buckets[key]?.project
+    return project?.name || key
   }
 
   const cleanup = () => helper.dispose()
@@ -1909,13 +1933,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('get-plan', (input) => withStore((store) => {
-    const id = asRecord(input).id
+  orca.panels.handle('get-plan', (input) => withStore(async (store) => {
+    const record = asRecord(input)
+    const id = record.id
     if (typeof id !== 'string' || !id.trim()) return failure('missing_id', '缺少计划 ID。')
     const found = findPlan(store, id.trim())
-    return found
-      ? { ok: true, plan: found.plan, project: found.bucket.project, projectKey: found.key, count: found.bucket.plans.length }
-      : failure('not_found', `没有找到计划 ${id.trim()}。`)
+    if (!found) return failure('not_found', `没有找到计划 ${id.trim()}。`)
+    const error = await checkSource(store, found, record)
+    if (error) return error
+    return {
+      ok: true,
+      plan: found.plan,
+      project: found.bucket.project,
+      projectKey: found.key,
+      count: found.bucket.plans.length
+    }
   }))
 
   orca.panels.handle('remove-plan', (input) => withStore(async (store) => {

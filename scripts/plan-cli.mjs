@@ -31,7 +31,8 @@ function printUsage() {
   node scripts/plan-cli.mjs open
 
 可选:
-  --project <ID 或名称>   list、add 和 move 默认使用聚焦工作区的项目，无项目时使用未关联
+  --project <ID 或名称>   list、add 和 move 默认使用聚焦工作区的项目，无项目时使用未关联；
+                          update 和 remove 只在该项目内按 ID 定位，跨项目必须显式给 --project
   --host <主机 ID>        同一 ID 或名称跨主机重复时可限定主机
   --from-project <项目>   可为 move 校验来源项目，配合 --from-host <主机 ID>
                           update 和 remove 按 ID 定位，可用 --project 和 --host 校验归属
@@ -620,7 +621,9 @@ async function commandUpdate(plugin, args) {
 
   let listed
   try {
-    listed = await request(plugin, 'get-plan', { id: payload.id }, args)
+    // get-plan now checks the plan belongs to the scope it is read in, so the
+    // read-back carries the same --project/--host the update used.
+    listed = await request(plugin, 'get-plan', { id: payload.id, ...projectArgs(args) }, args)
   } catch (error) {
     fail('verify_failed', `更新已返回，但读取计划栏失败：${error.message}`, {
       target,
