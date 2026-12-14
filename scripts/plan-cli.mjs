@@ -34,6 +34,8 @@ function printUsage() {
   --project <ID 或名称>   list、add 和 move 默认使用聚焦工作区的项目，无项目时使用未关联；
                           update 和 remove 只在该项目内按 ID 定位，跨项目必须显式给 --project
   --host <主机 ID>        同一 ID 或名称跨主机重复时可限定主机
+  --session <会话 ID>     读写该聊天的独立计划，和 --project 互斥
+  --from-session <会话 ID>  从会话移动计划到项目
   --from-project <项目>   可为 move 校验来源项目，配合 --from-host <主机 ID>
                           update 和 remove 按 ID 定位，可用 --project 和 --host 校验归属
   --environment <选择器>   指定 Orca 环境；默认使用当前环境或 local
@@ -428,6 +430,7 @@ export function normalizeStatusArg(value) {
 }
 
 function projectArgs(args) {
+  if (args.session) return { projectKey: `session:${args.session}` }
   return { project: args.project, host: args.host }
 }
 
@@ -717,7 +720,7 @@ async function commandRemove(plugin, args) {
   }
   let listed
   try {
-    listed = await request(plugin, 'get-plan', { id }, args)
+    listed = await request(plugin, 'get-plan', { id, ...projectArgs(args) }, args)
   } catch (error) {
     fail('verify_failed', `删除已返回，但读取计划栏失败：${error.message}`, {
       target,
@@ -746,6 +749,7 @@ async function commandMove(plugin, args) {
     result = await request(plugin, 'move-plan', {
       id,
       ...projectArgs(args),
+      fromProjectKey: args['from-session'] ? `session:${args['from-session']}` : undefined,
       fromProject: args['from-project'],
       fromHost: args['from-host']
     }, args)
@@ -815,8 +819,8 @@ async function resolvePluginKey(requested, args) {
 }
 
 const COMMAND_FLAGS = {
-  add: ['title', 'prompt', 'prompt-file', 'data', 'data-file', 'status', 'project', 'host'],
-  list: ['project', 'host'],
+  add: ['title', 'prompt', 'prompt-file', 'data', 'data-file', 'status', 'project', 'host', 'session'],
+  list: ['project', 'host', 'session'],
   update: [
     'id',
     'title',
@@ -826,12 +830,13 @@ const COMMAND_FLAGS = {
     'data-file',
     'done',
     'status',
+    'session',
     'project',
     'host'
   ],
-  move: ['id', 'project', 'host', 'from-project', 'from-host'],
-  remove: ['id', 'project', 'host'],
-  rm: ['id', 'project', 'host'],
+  move: ['id', 'project', 'host', 'session', 'from-project', 'from-host', 'from-session'],
+  remove: ['id', 'project', 'host', 'session'],
+  rm: ['id', 'project', 'host', 'session'],
   open: ['panel']
 }
 const COMMON_FLAGS = ['environment', 'plugin', 'panel', 'timeout-ms', 'json', 'help', 'h']
@@ -866,6 +871,15 @@ async function main() {
     return
   }
   if (!validateFlags(command, args)) return
+  for (const prefix of ['', 'from-']) {
+    const session = args[prefix + 'session']
+    if (session === undefined) continue
+    if (typeof session !== 'string' || !/^[\w.-]{1,200}$/.test(session) ||
+        args[prefix + 'project'] !== undefined || args[prefix + 'host'] !== undefined) {
+      fail('invalid_arguments', `--${prefix}session 需要有效会话 ID，且不能同时指定项目或主机。`)
+      return
+    }
+  }
   const usesData = typeof args.data === 'string' || typeof args['data-file'] === 'string'
   const usesFields =
     typeof args.title === 'string' ||

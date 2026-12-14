@@ -17,6 +17,7 @@ class Element {
     this.listeners.set(name, listener)
   }
   setAttribute() {}
+  removeAttribute() {}
   focus() {}
   append(...children: Element[]) { this.children.push(...children) }
   replaceChildren(...children: Element[]) { this.children = children }
@@ -27,7 +28,7 @@ class Element {
   close() { this.open = false }
 }
 
-test('HTML dropdown edits its selection and resets when a different worktree is focused', async () => {
+test('HTML dropdown follows the workspace and separates same-title chats from project plans', async () => {
   let focusedId = 'tree-1'
   const host = mockHost({
     results: {
@@ -54,9 +55,20 @@ test('HTML dropdown edits its selection and resets when a different worktree is 
     if (!nodes.has(id)) nodes.set(id, new Element())
     return nodes.get(id)!
   }
-  const request = (name: string, input?: any) => name === 'warm-plan-input'
-    ? Promise.resolve({ ok: true })
-    : mounted.request(name, input)
+  const choices = ['chat-a', 'chat-b'].map(sessionId => ({ sessionId, title: '同名聊天' }))
+  const edits: any[] = []
+  let activeChat: typeof choices[number] | undefined
+  const request = async (name: string, input?: any) => {
+    if (name === 'warm-plan-input') return { ok: true }
+    if (name === 'resolve-chat') {
+      return { ok: !!activeChat, choices, chat: activeChat, context: { workspaceId: focusedId } }
+    }
+    if (name === 'edit-plan') {
+      edits.push(input)
+      return input.sessionId ? { ok: true } : { ok: false, choices, code: 'ambiguous_chat' }
+    }
+    return mounted.request(name, input)
+  }
   const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
   const html = readFileSync(new URL('../panel/index.html', import.meta.url), 'utf8')
   const script = /<script>([\s\S]*?)<\/script>/u.exec(html)?.[1]
@@ -102,4 +114,41 @@ test('HTML dropdown edits its selection and resets when a different worktree is 
   assert.equal(projectSelect.value, first)
   const local = await request('list-plans', { project: 'a' }) as { count: number }
   assert.equal(local.count, 0)
+
+  const change = async (id: string, value: string) => {
+    get(id).value = value
+    get(id).listeners.get('change')!()
+    await tick()
+  }
+  const click = async (id: string) => {
+    get(id).listeners.get('click')!()
+    await tick()
+  }
+  await click('edit-plan')
+  assert.equal(get('edit-target-bar').hidden, false)
+  await change('edit-target', 'chat-b')
+  await click('edit-plan')
+  assert.equal(edits.at(-1).projectKey, first)
+  assert.equal(edits.at(-1).sessionId, 'chat-b')
+
+  await change('scope-mode', 'session')
+  assert.equal(get('session-select').options.length, 3)
+  assert.match(get('session-select').options[1]!.textContent, /chat-a/)
+  await change('session-select', 'chat-a')
+  await click('empty-add')
+  get('plan-title').value = '仅会话 A'
+  get('plan-prompt').value = '会话独立内容'
+  await click('save-plan')
+  assert.equal(get('plan-list').children.length, 1)
+  await click('edit-plan')
+  assert.equal(edits.at(-1).projectKey, 'session:chat-a')
+  assert.equal(edits.at(-1).sessionId, 'chat-a')
+  await change('session-select', 'chat-b')
+  assert.equal(get('plan-list').children.length, 0)
+  activeChat = choices[0]
+  await change('session-select', '')
+  assert.equal(get('plan-list').children.length, 1)
+  await change('scope-mode', 'project')
+  assert.equal(projectSelect.value, first)
+  assert.equal(get('plan-list').children.length, 0)
 })

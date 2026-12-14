@@ -105,7 +105,14 @@
       }
 
       .project-bar {
+        display: flex;
+        gap: 6px;
         padding: 0 9px 8px;
+      }
+
+      .project-bar .scope-mode {
+        flex: 0 0 auto;
+        width: auto;
       }
 
       .project-select {
@@ -702,9 +709,17 @@
       </header>
 
       <div class="project-bar">
+        <select id="scope-mode" class="input scope-mode" aria-label="计划模式">
+          <option value="project">项目模式</option>
+          <option value="session">会话模式</option>
+        </select>
         <select id="project-select" class="input project-select" aria-label="计划所属项目" disabled>
           <option>正在读取项目…</option>
         </select>
+        <select id="session-select" class="input project-select" aria-label="计划所属会话" hidden></select>
+      </div>
+      <div class="project-bar" id="edit-target-bar" hidden>
+        <select id="edit-target" class="input project-select" aria-label="编辑计划发送到的会话"></select>
       </div>
 
       <div id="status" class="status" role="status" aria-live="polite" hidden>
@@ -792,12 +807,17 @@
 
     <script>
       const STORAGE_KEY = 'plans.v1'
+      const MODE_KEY = 'planViewMode'
       const startTimeoutMs = 9000
       const KEEPALIVE_INTERVAL_MS = 120000
 
       const elements = {
         count: document.getElementById('count'),
         main: document.getElementById('plans-main'),
+        mode: document.getElementById('scope-mode'),
+        session: document.getElementById('session-select'),
+        targetBar: document.getElementById('edit-target-bar'),
+        target: document.getElementById('edit-target'),
         project: document.getElementById('project-select'),
         projectDialog: document.getElementById('project-dialog'),
         projectDialogTitle: document.getElementById('project-dialog-title'),
@@ -843,6 +863,11 @@
       let workspaceId
       let manualProjectKey = null
       let selectedProjectKey = null
+      let sessionMode = false
+      let pinnedSession = ''
+      let activeSession = ''
+      let chatGeneration = 0
+      let checkingChat = false
       let catalog = null
       let editingId = null
       let menuPlan = null
@@ -967,7 +992,7 @@
           statusTimer = window.setTimeout(
             () => {
               elements.status.hidden = true
-              elements.status.textContent = ''
+              elements.statusText.textContent = ''
             },
             tone === 'error' ? 7000 : 5000
           )
@@ -1296,7 +1321,7 @@
         elements.doneList.replaceChildren(...completed.map(buildRow))
         elements.doneCount.textContent = String(completed.length)
         elements.doneGroup.hidden = completed.length === 0
-        elements.empty.hidden = plans.length !== 0
+        elements.empty.hidden = plans.length !== 0 || (sessionMode && !selectedProjectKey)
         elements.allDone.hidden = !(open === 0 && completed.length > 0)
         document.title = plans.length > 0 ? '计划 (' + open + ')' : '计划'
         restoreFocus(focusBefore)
@@ -1335,9 +1360,106 @@
         elements.importText.value = ''
       }
 
+      function renderChats(answer) {
+        const choices = answer.choices || []
+        const select = sessionMode ? elements.session : elements.target
+        const auto = document.createElement('option')
+        auto.value = ''
+        auto.textContent = answer.ok ? '跟随当前 · ' + answer.chat.title : '请选择目标会话…'
+        const options = choices.map(chat => {
+          const option = document.createElement('option')
+          option.value = chat.sessionId
+          const duplicate = choices.some(other => other !== chat && other.title === chat.title)
+          option.textContent = (duplicate ? chat.sessionId.slice(0, 8) + ' · ' : '') + chat.title
+          option.title = chat.title + ' · ' + chat.sessionId
+          return option
+        })
+        if (pinnedSession && !options.some(option => option.value === pinnedSession)) {
+          pinnedSession = ''
+          setStatus('所选会话已关闭，已恢复跟随当前聊天。', 'info')
+        }
+        select.replaceChildren(auto, ...options)
+        select.value = pinnedSession
+        select.title = options.find(option => option.value === pinnedSession)?.title || auto.textContent
+        elements.targetBar.hidden = sessionMode || !choices.length
+      }
+
+      function clearSessionView() {
+        loadGeneration++
+        selectedProjectKey = null
+        plans = []
+        resetForms()
+        lockSelection()
+        render()
+      }
+
+      async function refreshChat() {
+        const generation = ++chatGeneration
+        checkingChat = true
+        try {
+          const answer = unwrapAnswer(await orca.plugin.request('resolve-chat', {}, { timeoutMs: 20000 }))
+          if (generation !== chatGeneration) return
+          const nextWorkspace = answer.context?.workspaceId
+          if (nextWorkspace && nextWorkspace !== workspaceId) {
+            if (workspaceId !== undefined) pinnedSession = ''
+            workspaceId = nextWorkspace
+            manualProjectKey = null
+          }
+          if (!answer.ok && !answer.choices && answer.code !== 'no_chat') {
+            throw new Error(answer.message || '暂时无法读取当前会话。')
+          }
+          if (!elements.addPanel.hidden || !elements.importPanel.hidden || elements.projectDialog.open) return
+          renderChats(answer)
+          activeSession = answer.ok ? answer.chat.sessionId : ''
+          const session = pinnedSession || activeSession
+          if (!sessionMode) return
+          if (!session) {
+            if (selectedProjectKey) clearSessionView()
+            setStatus(answer.message || '请选择目标会话。', 'info', { sticky: true })
+            return
+          }
+          if (selectedProjectKey !== 'session:' + session) {
+            clearSessionView()
+            setStatus('', 'info')
+            await reloadPlans()
+          }
+        } catch (error) {
+          if (generation !== chatGeneration) return
+          if (!pinnedSession) {
+            activeSession = ''
+            clearSessionView()
+          }
+          setStatus(error.message || '读取会话失败，请重试。', 'error')
+        } finally {
+          if (generation === chatGeneration) checkingChat = false
+        }
+      }
+
+      function changeMode(mode) {
+        sessionMode = mode === 'session'
+        elements.mode.value = sessionMode ? 'session' : 'project'
+        elements.project.hidden = sessionMode
+        elements.session.hidden = !sessionMode
+        elements.targetBar.hidden = true
+        pinnedSession = ''
+        activeSession = ''
+        chatGeneration++
+        checkingChat = false
+        clearSessionView()
+        setStatus('', 'info')
+        if (sessionMode) {
+          elements.session.replaceChildren()
+          void refreshChat()
+        } else {
+          void reloadPlans()
+        }
+      }
+
       async function reloadPlans() {
         const generation = ++loadGeneration
-        const manual = manualProjectKey
+        const session = pinnedSession || activeSession
+        if (sessionMode && !session) return
+        const manual = sessionMode ? 'session:' + session : manualProjectKey
         try {
           const request = { includeProjects: true }
           if (manual) request.projectKey = manual
@@ -1346,8 +1468,16 @@
 
           if (answer.catalog.workspaceId !== workspaceId) {
             workspaceId = answer.catalog.workspaceId
+            pinnedSession = ''
+            elements.targetBar.hidden = true
             manualProjectKey = null
             resetForms()
+            if (sessionMode) {
+              activeSession = ''
+              clearSessionView()
+              void refreshChat()
+              return
+            }
             if (manual) {
               lockSelection()
               answer = await planRequest('list-plans', { includeProjects: true })
@@ -1355,17 +1485,17 @@
               workspaceId = answer.catalog.workspaceId
             }
           }
-          if (manualProjectKey && answer.projectKey !== manualProjectKey) manualProjectKey = null
+          if (!sessionMode && manualProjectKey && answer.projectKey !== manualProjectKey) manualProjectKey = null
           catalog = answer.catalog
           selectedProjectKey = answer.projectKey
-          plans = answer.plans
-          renderProjectSelect()
+          plans = answer.plans.map(plan => ({ ...plan, projectKey: plan.projectKey || answer.projectKey }))
+          if (!sessionMode) renderProjectSelect()
           render()
           if (elements.projectDialog.open) renderProjectOptions()
           unlockSelection()
         } catch (error) {
           if (generation !== loadGeneration) return
-          unlockSelection()
+          if (selectedProjectKey) unlockSelection()
           setStatus(error.message, 'error')
         }
       }
@@ -1437,7 +1567,7 @@
 
       async function deletePlan(plan) {
         if (pendingDeletes.has(plan.id)) return
-        const entry = { plan, projectKey: plan.projectKey || null, timer: 0 }
+        const entry = { plan, projectKey: plan.projectKey || selectedProjectKey, timer: 0 }
         entry.timer = window.setTimeout(() => void commitDelete(plan.id), DELETE_UNDO_MS)
         pendingDeletes.set(plan.id, entry)
         // Disappear at once, but nothing leaves storage until the window closes.
@@ -1619,13 +1749,25 @@
         setStatus('正在写入…', 'info', { sticky: true })
 
         try {
-          const answer = await requestPlanStart(plan.prompt)
+          let answer
+          if (sessionMode) {
+            const current = unwrapAnswer(await orca.plugin.request('resolve-chat', {}, { timeoutMs: 20000 }))
+            if (current.ok && plan.projectKey === 'session:' + current.chat.sessionId) {
+              answer = await requestPlanStart(plan.prompt)
+            } else {
+              answer = unwrapAnswer(await orca.plugin.request('start-plan', { prompt: plan.prompt, clipboardOnly: true }))
+              if (answer.ok) answer.message = '已复制，请在所选会话中按 Ctrl+V 粘贴。'
+            }
+          } else {
+            answer = await requestPlanStart(plan.prompt)
+          }
           if (!answer || answer.ok !== true) {
             const message =
               answer && typeof answer.message === 'string' && answer.message
                 ? answer.message
                 : '开始失败，请重试。'
             setStatus(message + formatTimings(answer && answer.timings, 'failed'), 'error')
+            return
           } else if (answer.mode === 'clipboard') {
             setStatus(
               (typeof answer.message === 'string' && answer.message
@@ -1661,13 +1803,28 @@
         editPlanInFlight = true
         button.disabled = true
         button.setAttribute('aria-busy', 'true')
-        setStatus('正在把编辑指令发送到当前聊天…', 'info', { sticky: true })
+        setStatus('正在核对编辑会话…', 'info', { sticky: true })
+        const sourceKey = selectedProjectKey
 
         try {
-          const answer = unwrapAnswer(
-            await orca.plugin.request('edit-plan', { projectKey: selectedProjectKey }, { timeoutMs: 30000 })
-          )
+          const input = { projectKey: selectedProjectKey }
+          if (sessionMode) {
+            input.sessionId = selectedProjectKey.slice('session:'.length)
+            input.followActive = !pinnedSession
+          } else if (pinnedSession) {
+            input.sessionId = pinnedSession
+          }
+          const answer = unwrapAnswer(await orca.plugin.request('edit-plan', input, { timeoutMs: 45000 }))
+          if (sourceKey !== selectedProjectKey) return
           if (!answer || answer.ok !== true) {
+            if (answer?.choices?.length) {
+              renderChats(answer)
+              if (sessionMode && !pinnedSession) {
+                activeSession = ''
+                clearSessionView()
+              } else if (!sessionMode) elements.target.focus()
+            }
+            if (sessionMode && answer?.code === 'target_changed') void refreshChat()
             const message =
               answer && typeof answer.message === 'string' && answer.message
                 ? answer.message
@@ -1742,6 +1899,27 @@
         elements.importPanel.hidden = true
         elements.importToggle.setAttribute('aria-expanded', 'false')
       }
+
+      elements.mode.addEventListener('change', () => {
+        changeMode(elements.mode.value)
+        if (orca.storage.set) void orca.storage.set(MODE_KEY, elements.mode.value).catch(() => {})
+      })
+
+      elements.session.addEventListener('change', () => {
+        pinnedSession = elements.session.value
+        clearSessionView()
+        setStatus('', 'info')
+        if (pinnedSession) {
+          chatGeneration++
+          checkingChat = false
+          void reloadPlans()
+        } else void refreshChat()
+      })
+
+      elements.target.addEventListener('change', () => {
+        pinnedSession = elements.target.value
+        setStatus(pinnedSession ? '已选定会话，点击「编辑计划」发送。' : '', 'info')
+      })
 
       elements.project.addEventListener('change', () => {
         const key = elements.project.value
@@ -1869,16 +2047,20 @@
 
       const workspaceSubscription = orca.on('workspace.changed', ({ context }) => {
         const nextWorkspaceId = context?.workspaceId ?? null
-        if (workspaceId === nextWorkspaceId) return
+        if (workspaceId === nextWorkspaceId) {
+          if (sessionMode && !checkingChat && elements.addPanel.hidden && elements.importPanel.hidden) void refreshChat()
+          return
+        }
         workspaceId = nextWorkspaceId
         manualProjectKey = null
-        resetForms()
-        lockSelection()
-        void reloadPlans()
+        changeMode(elements.mode.value)
       })
       const createdSubscription = orca.on('workspace.created', () => void reloadPlans())
       const removedSubscription = orca.on('workspace.removed', () => void reloadPlans())
-      window.addEventListener('focus', () => void reloadPlans())
+      window.addEventListener('focus', () => {
+        if (!sessionMode) void reloadPlans()
+        else if (elements.addPanel.hidden && elements.importPanel.hidden) void refreshChat()
+      })
 
       orca.storage.onDidChange((change) => {
         if (change.key === STORAGE_KEY) void reloadPlans()
@@ -1894,13 +2076,25 @@
 
       render()
       lockSelection()
-      void reloadPlans()
+      if (orca.storage.get) {
+        elements.mode.disabled = true
+        void orca.storage.get(MODE_KEY).catch(() => 'project').then(mode => {
+          elements.mode.disabled = false
+          changeMode(mode)
+        })
+      } else changeMode('project')
       void warmPlanInput()
+      const chatTimer = setInterval(() => {
+        if (sessionMode && !document.hidden && !checkingChat && !editPlanInFlight &&
+            elements.addPanel.hidden && elements.importPanel.hidden && !elements.projectDialog.open &&
+            document.activeElement !== elements.session) void refreshChat()
+      }, 3000)
       const keepaliveTimer = setInterval(() => {
         void pingPlanInput()
       }, KEEPALIVE_INTERVAL_MS)
       window.addEventListener('unload', () => {
         clearInterval(keepaliveTimer)
+        clearInterval(chatTimer)
         workspaceSubscription.dispose()
         createdSubscription.dispose()
         removedSubscription.dispose()

@@ -135,6 +135,41 @@ public static class OrcaUiaHelper
         return padded.IndexOf(" " + token + " ", StringComparison.Ordinal) >= 0;
     }
 
+    private static string ParseActiveTabTitle(string name)
+    {
+        string title = name.Trim();
+        // The tab button name repeats the title after the close affordance.
+        string[] closers = { " \u5173\u95ed\u9009\u9879\u5361 ", " Close Tab " };
+        foreach (string closer in closers)
+        {
+            int at = title.IndexOf(closer, StringComparison.Ordinal);
+            if (at > 0)
+            {
+                title = title.Substring(0, at).Trim();
+                break;
+            }
+        }
+        string[] states = { "\u5de5\u4f5c\u4e2d ", "Working " };
+        foreach (string state in states)
+        {
+            if (title.StartsWith(state, StringComparison.Ordinal))
+            {
+                title = title.Substring(state.Length).Trim();
+                break;
+            }
+        }
+        string[] prefixes = { "\u5206\u652f\uff1a", "Branch: " };
+        foreach (string prefix in prefixes)
+        {
+            if (title.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                title = title.Substring(prefix.Length).Trim();
+                break;
+            }
+        }
+        return title;
+    }
+
     private static HashSet<int> GetOrcaPids(bool forceRefresh)
     {
         lock (Sync)
@@ -639,12 +674,14 @@ public static class OrcaUiaHelper
                     var current = button.Current;
                     var className = current.ClassName ?? "";
                     var name = current.Name ?? "";
-                    if (activeTabTitle.Length == 0 &&
-                        HasClassToken(className, "bg-tab-active") &&
+                    bool activeTab =
+                        HasClassToken(className, "bg-tab-active") ||
+                        HasClassToken(className, "bg-pill-active-bg");
+                    if (activeTabTitle.Length == 0 && activeTab &&
                         className.IndexOf("w-full", StringComparison.Ordinal) >= 0 &&
                         name.Trim().Length > 0)
                     {
-                        activeTabTitle = name.Trim();
+                        activeTabTitle = ParseActiveTabTitle(name);
                         activeTabDescription = "";
                     }
                     if (activeRowTitle.Length == 0 &&

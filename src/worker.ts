@@ -99,7 +99,9 @@ export interface ChatContextInfo {
   hasComposer?: boolean
 }
 
-type ChatTargetResult = { ok: true; chat: ChatTarget } | { ok: false; code: string; message: string }
+type ChatTargetResult = ({ ok: true; chat: ChatTarget } | { ok: false; code: string; message: string }) & {
+  choices?: ChatTarget[]
+}
 
 interface HelperResponse {
   id: number | null
@@ -303,11 +305,6 @@ function findPlan(store: PlanStore, id: string) {
     if (index !== -1) return { key, bucket, index, plan: bucket.plans[index]! }
   }
   return null
-}
-
-function putBucket(store: PlanStore, project: Project | null, plans: StoredPlan[]) {
-  // Keep the identity and last known name even after the last plan is moved or removed.
-  putBucketAt(store, projectKey(project), project, plans)
 }
 
 function putBucketAt(
@@ -534,6 +531,13 @@ async function loadProjectCatalog(orca: OrcaWorkerApi, store: PlanStore): Promis
 
 function resolveProject(catalog: ProjectCatalog, input: Record<string, unknown>) {
   const { projectKey: key, project, host } = input
+  if (typeof key === 'string' && key.startsWith('session:')) {
+    if (!/^session:[\w.-]{1,200}$/.test(key) || project !== undefined || host !== undefined) {
+      return failure('invalid_session', '请选择有效的聊天会话。')
+    }
+    const entry: ProjectEntry = { key, project: null, removed: false, count: 0, updatedAt: 0 }
+    return { ok: true as const, entry }
+  }
   if ((key !== undefined && (typeof key !== 'string' || !key)) ||
       (project !== undefined && (typeof project !== 'string' || !project.trim())) ||
       (host !== undefined && (typeof host !== 'string' || !host.trim() || project === undefined))) {
@@ -1190,28 +1194,16 @@ async function resolveChatById(sessionId: string): Promise<ChatTargetResult> {
 async function resolveCurrentChat(
   helper: UiaHelperClient,
   overrideSessionId: string | null,
-  orca?: OrcaWorkerApi
+  orca: OrcaWorkerApi,
+  current?: ChatContextInfo
 ): Promise<ChatTargetResult> {
   if (overrideSessionId) return resolveChatById(overrideSessionId)
 
   const [context, workspaceContext] = await Promise.all([
-    readChatContext(helper),
-    orca ? orca.host.call('workspace.readContext').catch(() => null) : Promise.resolve(null)
+    current ?? readChatContext(helper),
+    orca.host.call('workspace.readContext').catch(() => null)
   ])
-  if (!context.ok) {
-    return {
-      ok: false,
-      code: 'no_orca',
-      message: `无法读取 Orca 窗口，未发送编辑提示词：${context.message || context.reason || '未知原因'}`
-    }
-  }
-  if (context.chatInputs === 0 || context.hasComposer !== true) {
-    return {
-      ok: false,
-      code: 'no_chat',
-      message: '当前没有打开的 Orca 聊天输入框。请先打开一个聊天，再点「编辑计划」。'
-    }
-  }
+  const canFollow = context.ok && context.hasComposer && context.chatInputs !== 0
 
   const workspaceId =
     typeof workspaceContext?.workspaceId === 'string' && workspaceContext.workspaceId.trim()
@@ -1235,18 +1227,21 @@ async function resolveCurrentChat(
     const chats = Array.isArray(listed.result.chats)
       ? (listed.result.chats as BotChatRow[])
       : []
+    const choices = chats.filter(row => !row.closed && row.id).map(row => ({
+      sessionId: row.id, title: row.home ? '主聊天' : row.title, home: !!row.home
+    }))
+    if (!canFollow) return { ...failure('no_chat', '请选择目标会话。'), choices }
     const chosen = chooseBotChatTarget(context, chats)
     if (chosen.ok) {
       chosen.chat.workspace = context.botName
     }
-    return chosen
+    return { ...chosen, choices }
   }
 
+  if (!workspaceId) return failure('no_workspace', '请先打开工作区。')
   const [agents, hostAgents] = await Promise.all([
-    runOrcaJson(['agent', 'list', '--json'], ORCA_QUERY_TIMEOUT_MS),
-    orca && workspaceId
-      ? orca.host.call('agents.list', { workspaceId }).catch(() => null)
-      : Promise.resolve(null)
+    runOrcaJson(['agent', 'list', '--worktree', workspaceId, '--json'], ORCA_QUERY_TIMEOUT_MS),
+    orca.host.call('agents.list', { workspaceId }).catch(() => null)
   ])
   if (!agents.ok) {
     return {
@@ -1265,7 +1260,7 @@ async function resolveCurrentChat(
   }
 
   const rows = Array.isArray(agents.result.agents) ? agents.result.agents : []
-  const allChats = rows.filter(
+  const chats = rows.filter(
     (row): row is Record<string, unknown> =>
       !!row &&
       typeof row === 'object' &&
@@ -1278,14 +1273,11 @@ async function resolveCurrentChat(
     return {
       orcaSessionId: sessionId,
       title: hostTitle && hostTitle.length > stripTrailingEllipsis(cliTitle).length ? hostTitle : cliTitle,
-      workspace: typeof row.workspace === 'string' ? row.workspace : undefined,
-      worktreeId: typeof row.worktreeId === 'string' ? row.worktreeId : undefined
+      workspace: typeof row.workspace === 'string' ? row.workspace : undefined
     }
   })
 
-  const chats = workspaceId
-    ? allChats.filter((chat) => chat.worktreeId === workspaceId)
-    : allChats
+  const choices = [...new Map(chats.map(row => [row.orcaSessionId, workspaceTarget(row)])).values()]
   if (chats.length === 0) {
     return {
       ok: false,
@@ -1293,19 +1285,15 @@ async function resolveCurrentChat(
       message: '当前 Orca 窗口没有打开的聊天。请先打开一个聊天，再点「编辑计划」。'
     }
   }
-  if (chats.length === 1) {
-    const only = chats[0]!
-    return {
-      ok: true,
-      chat: workspaceTarget(only)
-    }
-  }
+  if (!canFollow) return { ...failure('no_chat', '请选择目标会话。'), choices }
+  if (choices.length === 1) return { ok: true, chat: choices[0]!, choices }
   const chosen = chooseWorkspaceChatTarget(context, chats)
-  if (chosen) return { ok: true, chat: chosen }
+  if (chosen) return { ok: true, chat: chosen, choices }
   return {
     ok: false,
+    choices,
     code: 'ambiguous_chat',
-    message: '当前工作区有多个聊天，无法确定点击时是哪一条。请先在左侧点选目标聊天并保持其标签页在前台，再点「编辑计划」。'
+    message: '请选择目标会话，再点「编辑计划」。'
   }
 }
 
@@ -1324,7 +1312,8 @@ export function buildEditPlanPrompt(
   plans: readonly StoredPlan[],
   chat: ChatTarget,
   project: Project | null = null,
-  members: readonly EditPromptMember[] = []
+  members: readonly EditPromptMember[] = [],
+  sessionMode = false
 ): string {
   const sorted = [...plans].sort((a, b) => a.createdAt - b.createdAt)
   const shown = sorted.slice(0, 40)
@@ -1368,20 +1357,22 @@ export function buildEditPlanPrompt(
         .join('\n')}\n`
     : ''
 
-  const projectArgs = grouped
+  const projectArgs = sessionMode ? `--session ${JSON.stringify(chat.sessionId)}` : grouped
     ? '<项目参数>'
     : project
       ? `--project ${JSON.stringify(project.projectId)} --host ${JSON.stringify(project.hostId)}`
       : '--project unassigned'
-  const projectLabel = grouped
+  const projectLabel = sessionMode ? `会话「${chatLabel}」的独立计划` : grouped
     ? `bot 汇总视图（共 ${usableMembers.length} 个项目，计划分散在下列项目中，每条计划后标注了所属项目）`
     : project
       ? `${oneLine(project.name, 200)}（projectId=${project.projectId}，hostId=${project.hostId}）`
       : '未关联'
-  const moveSource = grouped
+  const moveSource = sessionMode ? `--from-session ${JSON.stringify(chat.sessionId)}` : grouped
     ? '<来源项目参数>'
     : projectArgs.replace('--project', '--from-project').replace('--host', '--from-host')
-  const rule3 = grouped
+  const rule3 = sessionMode
+    ? `3. 会话边界：只同步当前会话的计划。所有读写命令都须带 ${projectArgs}，移动时用 ${moveSource} 指定来源。先 list 校验 ID，仅在用户明确要求时移动到项目。`
+    : grouped
     ? '3. 项目边界与 ID 校验：当前是 bot 汇总视图，计划分散在多个项目。先用该计划所属项目的 <项目参数> 执行 list 确认 ID 仍属于该项目；update、remove 必须带上该计划所属项目的 <项目参数>；add 必须落到上面列出的某个具体项目，禁止使用 unassigned；不要按标题猜 ID。仅在用户明确指定移动目标时才执行 move。'
     : '3. 项目边界与 ID 校验：只操作当前项目的计划。先用带项目参数的 list 确认 ID 仍在本项目，再按 ID 更新、删除或移动；不要按标题猜 ID。仅在用户明确指定移动目标时才执行 move。'
 
@@ -1389,8 +1380,8 @@ export function buildEditPlanPrompt(
 这是编辑指令，不是一条计划。不要把这段提示词、按钮名或“编辑计划”本身新增到计划栏。
 请阅读本聊天最近的完整对话，优先落实用户已明确提出的计划修改要求，同时主动总结对话中的待办任务、后续步骤及已完成事项，直接增量同步到 Orca 计划栏的真实数据；不要只给建议或示例。
 
-当前项目：${projectLabel}
-当前项目的计划（共 ${sorted.length} 条）：
+当前${sessionMode ? '范围' : '项目'}：${projectLabel}
+当前${sessionMode ? '会话' : '项目'}的计划（共 ${sorted.length} 条）：
 ${empty}${more}
 ${memberLines}
 可用命令（在终端执行；路径是绝对路径）：
@@ -1722,10 +1713,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           ? record.sessionId.trim()
           : null
       const context = await readChatContext(helper)
-      const target = await resolveCurrentChat(helper, override, orca)
+      const target = await resolveCurrentChat(helper, override, orca, context)
       return {
-        ok: target.ok,
-        ...(target.ok ? { chat: target.chat } : { code: target.code, message: target.message }),
+        ...target,
         context
       }
     } catch (error) {
@@ -1745,6 +1735,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         ? record.sessionId.trim()
         : null
     const dryRun = record.dryRun === true
+    const sessionMode = typeof record.projectKey === 'string' && record.projectKey.startsWith('session:')
+    if (sessionMode && (!override || record.projectKey !== `session:${override}`)) {
+      return failure('target_changed', '聊天与计划所属会话不匹配，请重新选择。')
+    }
 
     const selection = await withStore(async (store) => {
       const catalog = await readProjectCatalog(store)
@@ -1770,13 +1764,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
     if (!selection.ok) return selection
     const { plans, project, members } = selection
-    const target = await resolveCurrentChat(helper, override, orca)
+    const target = await resolveCurrentChat(helper, record.followActive ? null : override, orca)
     if (!target.ok) {
       orca.log(`[edit-plan] target failed: ${target.code} ${target.message}`)
       return target
     }
 
-    const prompt = buildEditPlanPrompt(plans, target.chat, project, members)
+    if (override && target.chat.sessionId !== override.replace(/^orca_session_id:/, '')) {
+      return failure('target_changed', '前台聊天已切换，请核对会话后再编辑。')
+    }
+    const prompt = buildEditPlanPrompt(plans, target.chat, project, members, sessionMode)
     if (dryRun) {
       return {
         ok: true,
@@ -1788,7 +1785,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    if (!override) {
+    if (!override || record.followActive) {
       const confirm = await resolveCurrentChat(helper, null, orca)
       if (confirm.ok && confirm.chat.sessionId !== target.chat.sessionId) {
         orca.log(
@@ -1800,9 +1797,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           message: '发送前聊天标签页发生了变化，已取消发送，避免发到错误聊天。请在目标聊天中重试。'
         }
       }
-      if (!confirm.ok) {
-        orca.log(`[edit-plan] target confirm failed (${confirm.code}); sending to first resolution`)
-      }
+      if (!confirm.ok) return confirm
     }
 
     const key = `${target.chat.sessionId}\n${prompt}`
@@ -1928,7 +1923,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const status: PlanStatus = value.status ?? 'todo'
         return { ...value, id, status, done: status === 'done', createdAt: createdAt + index }
       })
-      putBucket(store, project, [...current, ...plans])
+      putBucketAt(store, key, project, [...current, ...plans])
       await saveStore(store)
       return { ok: true, plan: plans[0], plans, project, projectKey: key, count: current.length + plans.length }
     })
@@ -1950,7 +1945,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       plan.done = plan.status === 'done'
       const plans = [...found.bucket.plans]
       plans[found.index] = plan
-      putBucket(store, found.bucket.project, plans)
+      putBucketAt(store, found.key, found.bucket.project, plans)
       await saveStore(store)
       return { ok: true, plan, project: found.bucket.project, count: plans.length }
     })
@@ -1982,7 +1977,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const error = await checkSource(store, found, record)
     if (error) return error
     const plans = found.bucket.plans.filter((plan) => plan.id !== found.plan.id)
-    putBucket(store, found.bucket.project, plans)
+    putBucketAt(store, found.key, found.bucket.project, plans)
     await saveStore(store)
     return { ok: true, removed: found.plan.id, project: found.bucket.project, count: plans.length }
   }))

@@ -328,6 +328,49 @@ const context = (workspaceId: string) => ({ workspaceId, branch: 'main', display
 const title = '隔离验证'
 const input = { title, prompt: '验证内容' }
 
+test('two chats in one project have independent plans and share the project view', async () => {
+  const host = testHost({}, {
+    'workspace.readContext': context('tree-1'),
+    'workspace.list': { workspaces: [worktree('tree-1', 'a')], truncated: false },
+    'project.list': { projects: [projectA], truncated: false }
+  })
+  const mounted = await mountWorker(worker, { host })
+  const call = (name: string, data: object) => mounted.request(name, data) as Promise<any>
+  const a = { projectKey: 'session:chat-a' }
+  const b = { projectKey: 'session:chat-b' }
+  const shared = await call('add-plan', input)
+  const first = await call('add-plan', { ...a, ...input })
+  assert.equal(first.ok, true)
+  const second = await call('import-plans', { ...b, items: [input] })
+  assert.equal(second.ok, true)
+  const id = first.plan.id
+  assert.equal((await call('update-plan', { ...b, id, done: true })).ok, false)
+  assert.equal((await call('remove-plan', { id })).ok, false)
+  assert.equal((await call('update-plan', { ...a, id, status: 'doing' })).ok, true)
+  assert.equal((await call('get-plan', { ...a, id })).plan.status, 'doing')
+  assert.deepEqual((await call('list-plans', b)).plans, [second.plan])
+  assert.equal((await call('remove-plan', { ...a, id })).ok, true)
+  assert.equal((await call('list-plans', a)).count, 0)
+  assert.deepEqual((await call('list-plans', { project: 'a' })).plans, [shared.plan])
+  assert.equal((await call('list-plans', { projectKey: 'session:', includeProjects: true })).ok, false)
+  assert.equal((await call('edit-plan', { ...b, sessionId: 'chat-a', dryRun: true })).ok, false)
+  const moved = await call('move-plan', { id: second.plan.id, fromProjectKey: b.projectKey, project: 'a' })
+  assert.equal(moved.ok, true)
+  assert.equal((await call('list-plans', b)).count, 0)
+  assert.equal((await call('list-plans', { project: 'a' })).count, 2)
+})
+
+test('the edit prompt binds every operation to the selected session ID', () => {
+  const chat = { sessionId: 'chat-a', title: '同名聊天', home: false }
+  const prompt = worker.buildEditPlanPrompt([], chat, null, [], true)
+  const commands = prompt.split('\n').filter(line => line.includes('plan-cli.mjs'))
+  assert.equal(commands.length, 5)
+  for (const command of commands) {
+    assert.ok(command.includes(command.includes(' move ') ? '--from-session "chat-a"' : '--session "chat-a"'))
+  }
+  assert.equal(prompt.includes('--project unassigned'), false)
+})
+
 test('reading a legacy array migrates it once to unassigned and discards scope', async () => {
   const host = testHost({ [worker.PLAN_STORAGE_KEY]: [{ ...existingPlan, scope: 'chat' }] })
   const mounted = await mountWorker(worker, { host })
